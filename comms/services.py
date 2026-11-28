@@ -3020,7 +3020,7 @@ def _build_structural_intro(open_n, sched_n, comp_n, canc_n):
         status_text = " and ".join(status)
         if actions:
             actions_text = " and ".join(actions)
-            return f"Last week there {verb} {status_text}, and {actions_text}."
+            return f"Last week there {verb} {status_text}. {actions_text.capitalize()}."
         return f"Last week there {verb} {status_text}."
 
     # Only actions, no status
