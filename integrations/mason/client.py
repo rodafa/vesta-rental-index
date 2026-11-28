@@ -255,6 +255,17 @@ class MasonClient:
             params["updatedAfter"] = updated_after
         return self.get_paginated("estimates", params)
 
+    def get_scheduling_blocks(self, block_type=None):
+        """GET /scheduling-blocks with optional blockType filter.
+
+        block_type: e.g. "confirmed" — only return blocks of this type.
+        Returns all matching records (paginated).
+        """
+        params = {}
+        if block_type:
+            params["blockType"] = block_type
+        return self.get_paginated("scheduling-blocks", params)
+
     def get_contacts(self, contact_ids):
         """
         GET /contacts with ids filter, chunked to CONTACTS_CHUNK_SIZE.

@@ -327,13 +327,17 @@ def get_portfolio_work_order_data_mason(
         if pms_wo_number:
             wo_dict["work_order_number"] = str(pms_wo_number)
 
-        # Mason-sourced dates
+        # Mason-sourced dates — only overwrite when Mason resolved a value.
+        # When Mason returns None, the Rentvine value already on wo_dict
+        # (from _work_order_to_dict) is preserved as the fallback.
         scheduled_date = _parse_date(wo.get("_scheduled_date"))
         completed_date = _parse_date(wo.get("_completed_date"))
         cancelled_date = _parse_date(wo.get("_cancelled_date"))
 
-        wo_dict["scheduled_start_date"] = scheduled_date
-        wo_dict["date_closed"] = completed_date
+        if scheduled_date is not None:
+            wo_dict["scheduled_start_date"] = scheduled_date
+        if completed_date is not None:
+            wo_dict["date_closed"] = completed_date
 
         # Mason-sourced metadata
         wo_dict["source_created_at"] = wo.get("createdAt")
@@ -373,6 +377,18 @@ def get_portfolio_work_order_data_mason(
             wo_dict["owner_handling"] = True
             wo_dict["owner_handling_mode"] = oh["mode"]
             wo_dict["owner_handling_assigned_at"] = oh["assigned_at"]
+
+        # Activity status for open work orders (derived from Mason events).
+        if wo.get("_activity_status"):
+            wo_dict["activity_status"] = wo["_activity_status"]
+            wo_dict["activity_status_detail"] = wo["_activity_status_detail"]
+            if wo.get("_activity_status_visit_date"):
+                wo_dict["activity_status_visit_date"] = _parse_date(
+                    wo["_activity_status_visit_date"]
+                )
+                wo_dict["activity_status_visit_vendor"] = wo.get(
+                    "_activity_status_visit_vendor", ""
+                )
 
         bucket = wo["_mapped_bucket"]
 

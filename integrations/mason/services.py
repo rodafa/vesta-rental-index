@@ -18,6 +18,7 @@ Returns an index structure consumed by maintenance.mason_selectors.
 
 import logging
 import re
+import zoneinfo
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 
@@ -50,6 +51,29 @@ _EXCLUDED_STATUSES = {"duplicate"}
 
 # Mason status that falls back to Rentvine derived_status.
 _RENTVINE_FALLBACK_STATUSES = {"not_handled_by_mason"}
+
+# How many days of activity logs to fetch for status derivation on
+# open-bucket WOs.  30 days recovers ~85% of open WOs that would
+# otherwise have no status-producing events in the narrow 2-day window.
+_STATUS_ACTIVITY_WINDOW_DAYS = 30
+
+# Event types that produce a meaningful, owner-facing status signal.
+# status_changed is deliberately excluded — it is a workflow transition,
+# not a signal the owner cares about.
+_STATUS_EVENTS = {
+    "vendor_reject_work": "vendor_declined",
+    "tech_denied_job": "vendor_declined",
+    "vendor_work_order_confirmed": "vendor_accepted",
+    "tenant_confirmed_scheduling": "tenant_responded",
+    "tenant_confirmation_status_updated": "tenant_responded",
+    "vendor_scheduled_time_confirmed": "visit_time_confirmed",
+    "visit_unscheduled": "visit_rebooking",
+    "visit_rescheduled": "visit_rebooking",
+    "portal_visit_unscheduled": "visit_rebooking",
+    "estimate_requested": "awaiting_estimate",
+    "estimate_approved": "estimate_approved",
+    "estimate_rejected": "estimate_rejected",
+}
 
 
 def _build_rentvine_lookup():
@@ -118,27 +142,58 @@ def _resolve_vendor_names(work_orders, client):
             wo["_vendor_name"] = contact_map.get(str(vid), "")
 
 
-def _resolve_scheduled_date(wo, visits_index):
+def _resolve_scheduled_date(wo, visits_index, scheduling_index, activity_index):
     """
     Derive scheduled_date for a work order.
 
     Priority:
-    1. Visit logDate from the visits index.
-    2. vendorWorkOrderRequest.scheduledConfirmedAt on the WO itself.
+    1. Confirmed scheduling block start (converted to local date via timezone).
+    2. Activity event details.scheduledDate from vendor_scheduled_time_confirmed.
+    3. Completed-visit logDate (actual on-site work date).
+
+    Returns YYYY-MM-DD string or None.  When None the caller should fall back
+    to the Rentvine scheduled_start_date rather than leave the date blank.
     """
     wo_id = wo.get("id")
+
+    # Priority 1: confirmed scheduling block
+    blocks = scheduling_index.get(wo_id, [])
+    if blocks:
+        latest = max(blocks, key=lambda b: b.get("createdAt", ""))
+        start_utc = latest.get("start", "")
+        tz_name = latest.get("timezone", "")
+        if start_utc:
+            try:
+                start_clean = start_utc.replace("Z", "+00:00")
+                if ".000+00:00" in start_clean:
+                    start_clean = start_clean.replace(".000+00:00", "+00:00")
+                utc_dt = datetime.fromisoformat(start_clean)
+                local_tz = (
+                    zoneinfo.ZoneInfo(tz_name) if tz_name else timezone.utc
+                )
+                return utc_dt.astimezone(local_tz).date().isoformat()
+            except (ValueError, TypeError, KeyError):
+                pass
+
+    # Priority 2: activity event scheduledDate
+    wo_logs = activity_index.get(wo_id, [])
+    sched_events = [
+        log for log in wo_logs
+        if log.get("eventType") == "vendor_scheduled_time_confirmed"
+    ]
+    if sched_events:
+        latest_ev = max(sched_events, key=lambda e: e.get("timestamp", ""))
+        sd = (latest_ev.get("details") or {}).get("scheduledDate")
+        if sd:
+            return sd
+
+    # Priority 3: completed-visit logDate (on-site work date, not scheduling)
     visits = visits_index.get(wo_id, [])
     for visit in visits:
-        log_date = visit.get("logDate")
-        if log_date:
-            return log_date
-
-    # Fallback: scheduledConfirmedAt from the vendor request block
-    vendor_req = wo.get("vendorWorkOrderRequest") or {}
-    confirmed = vendor_req.get("scheduledConfirmedAt")
-    if confirmed:
-        # May be datetime — take date portion
-        return confirmed[:10] if len(confirmed) >= 10 else confirmed
+        if (visit.get("status") or "").lower() == "complete":
+            log_date = visit.get("logDate")
+            if log_date:
+                return log_date[:10] if len(log_date) >= 10 else log_date
 
     return None
 
@@ -252,6 +307,150 @@ def _resolve_cancelled_date(wo, activity_index):
                     return ts[:10] if len(ts) >= 10 else ts
 
     return None
+
+
+def _derive_activity_status(wo, activity_index):
+    """Derive ONE structured status for an open-bucket work order.
+
+    Returns a dict with keys:
+        status_key: short machine key (e.g. "vendor_declined") or None
+        detail: owner-facing string or None
+        visit_date: "YYYY-MM-DD" string when status_key == "visit_time_confirmed"
+        visit_vendor: vendor name string when status_key == "visit_time_confirmed"
+
+    Signal precedence: latest status-producing event wins (chronological).
+    If no events, fall back to raw WO fields (vendorContactId, mason_status).
+    If nothing is derivable, return all-None dict.
+
+    Every detail string states ONLY what the event itself proves.
+    """
+    empty = {
+        "status_key": None,
+        "detail": None,
+        "visit_date": None,
+        "visit_vendor": None,
+    }
+
+    wo_id = wo.get("id")
+    logs = activity_index.get(wo_id, [])
+
+    # Filter to status-producing events, sort newest first
+    status_events = [
+        log for log in logs
+        if (log.get("eventType") or log.get("type") or "") in _STATUS_EVENTS
+    ]
+
+    if status_events:
+        status_events.sort(
+            key=lambda e: e.get("timestamp", ""), reverse=True,
+        )
+        latest = status_events[0]
+        event_type = latest.get("eventType") or latest.get("type") or ""
+        status_key = _STATUS_EVENTS[event_type]
+        details = latest.get("details") or {}
+        vendor_name = wo.get("_vendor_name") or ""
+
+        if status_key == "vendor_declined":
+            declined_vendor = details.get("vendorName") or "The vendor"
+            return {
+                "status_key": status_key,
+                "detail": f"{declined_vendor} declined the job",
+                "visit_date": None,
+                "visit_vendor": None,
+            }
+
+        if status_key == "vendor_accepted":
+            accepted_vendor = (
+                details.get("vendorName") or vendor_name or "The vendor"
+            )
+            return {
+                "status_key": status_key,
+                "detail": f"{accepted_vendor} accepted the job",
+                "visit_date": None,
+                "visit_vendor": None,
+            }
+
+        if status_key == "tenant_responded":
+            return {
+                "status_key": status_key,
+                "detail": "Tenant provided availability",
+                "visit_date": None,
+                "visit_vendor": None,
+            }
+
+        if status_key == "visit_time_confirmed":
+            conf_vendor = (
+                details.get("vendorName") or vendor_name or "the vendor"
+            )
+            sched_date = details.get("scheduledDate") or ""
+            # Default detail is future-tense; the payload builder overrides
+            # to past-tense when sched_date < send_date.
+            if sched_date:
+                detail = (
+                    f"Visit confirmed with {conf_vendor} for {sched_date}"
+                )
+            else:
+                detail = f"Visit confirmed with {conf_vendor}"
+            return {
+                "status_key": status_key,
+                "detail": detail,
+                "visit_date": sched_date or None,
+                "visit_vendor": conf_vendor,
+            }
+
+        if status_key == "visit_rebooking":
+            return {
+                "status_key": status_key,
+                "detail": "Previous visit was unscheduled",
+                "visit_date": None,
+                "visit_vendor": None,
+            }
+
+        if status_key == "awaiting_estimate":
+            return {
+                "status_key": status_key,
+                "detail": "Awaiting repair estimate",
+                "visit_date": None,
+                "visit_vendor": None,
+            }
+
+        if status_key == "estimate_approved":
+            return {
+                "status_key": status_key,
+                "detail": "Estimate approved",
+                "visit_date": None,
+                "visit_vendor": None,
+            }
+
+        if status_key == "estimate_rejected":
+            return {
+                "status_key": status_key,
+                "detail": "Estimate declined",
+                "visit_date": None,
+                "visit_vendor": None,
+            }
+
+    # No status-producing events — fall back to raw WO fields.
+    vendor_name = wo.get("_vendor_name") or ""
+    mason_status = wo.get("_mason_status", "")
+
+    if vendor_name and mason_status == "work_in_progress":
+        return {
+            "status_key": "vendor_assigned",
+            "detail": f"Assigned to {vendor_name}",
+            "visit_date": None,
+            "visit_vendor": None,
+        }
+
+    if mason_status == "estimated":
+        return {
+            "status_key": "estimate_received",
+            "detail": "Repair estimate received",
+            "visit_date": None,
+            "visit_vendor": None,
+        }
+
+    return empty
 
 
 def _is_recurring(wo):
@@ -369,6 +568,7 @@ def fetch_mason_work_order_sweep(period_start, period_end):
         "visits_index": {mason_wo_id: [visit_records]},
         "activity_index": {mason_wo_id: [activity_records]},
         "estimates_index": {mason_wo_id: [estimate_records]},
+        "scheduling_index": {mason_wo_id: [confirmed scheduling blocks]},
         "rentvine_lookup": {rentvine_id: WorkOrder},
     }
 
@@ -377,7 +577,8 @@ def fetch_mason_work_order_sweep(period_start, period_end):
         - _rentvine_id: int or None (join key)
         - _local_wo: WorkOrder instance or None
         - _vendor_name: str
-        - _scheduled_date: str (YYYY-MM-DD) or None
+        - _scheduled_date: str (YYYY-MM-DD) or None — from scheduling block,
+                           activity event, or completed visit (in that order)
         - _completed_date: str (YYYY-MM-DD) or None
         - _cancelled_date: str (YYYY-MM-DD) or None
         - _work_performed_note: str or None
@@ -386,6 +587,12 @@ def fetch_mason_work_order_sweep(period_start, period_end):
         - _mason_status: raw Mason status string
         - _mapped_bucket: "open" | "scheduled" | "completed" | "cancelled"
                           | "excluded" | "rentvine_fallback"
+        - _activity_status: str or None — derived status key for open WOs
+        - _activity_status_detail: str or None — owner-facing status text
+        - _activity_status_visit_date: str or None — "YYYY-MM-DD" for
+                                       visit_time_confirmed only
+        - _activity_status_visit_vendor: str or None — vendor name for
+                                         visit_time_confirmed only
     """
     client = MasonClient()
     rentvine_lookup = _build_rentvine_lookup()
@@ -436,14 +643,17 @@ def fetch_mason_work_order_sweep(period_start, period_end):
 
     # ── Sub-resource sweeps ──────────────────────────────────────────
 
-    # Activity logs: windowed only.  Activity logs derive completed_date
-    # and cancelled_date, which are only needed for Part 2 (windowed)
-    # work orders.  Part 1 open WOs never need activity logs.
-    activity_logs = client.get_activity_logs(after=buffer_start)
+    # Activity logs: 30-day window for status derivation on open WOs.
+    # Also covers completed_date and cancelled_date derivation (which only
+    # needs ~2 days, so the wider window is a strict superset).
+    activity_start = _date_to_utc_iso(
+        period_start - timedelta(days=_STATUS_ACTIVITY_WINDOW_DAYS)
+    )
+    activity_logs = client.get_activity_logs(after=activity_start)
     if not activity_logs:
         logger.error(
             "mason_activity_logs_zero_records",
-            extra={"after": buffer_start},
+            extra={"after": activity_start},
         )
     activity_index = _index_by_work_order_id(activity_logs)
 
@@ -512,6 +722,18 @@ def fetch_mason_work_order_sweep(period_start, period_end):
         extra={"count": len(estimates)},
     )
 
+    # ── Scheduling blocks: confirmed only ─────────────────────────
+    # Scheduling blocks are the authoritative appointment record.
+    # blockType=confirmed filter cuts ~75% of records (686 vs 2720).
+    # No date windowing — same rationale as estimates: Part 1 open WOs
+    # have no date bound, so windowing would miss old confirmed blocks.
+    sched_blocks = client.get_scheduling_blocks(block_type="confirmed")
+    scheduling_index = _index_by_work_order_id(sched_blocks)
+    logger.info(
+        "mason_scheduling_blocks_fetched",
+        extra={"count": len(sched_blocks)},
+    )
+
     # ── Join to local WorkOrder records ──────────────────────────────
     # pms.workOrderId where pms.system == "rentvine" → WorkOrder.rentvine_id
     join_failures = []
@@ -562,7 +784,9 @@ def fetch_mason_work_order_sweep(period_start, period_end):
 
     # ── Derive dates and bucket assignment ───────────────────────────
     for wo in all_work_orders:
-        wo["_scheduled_date"] = _resolve_scheduled_date(wo, visits_index)
+        wo["_scheduled_date"] = _resolve_scheduled_date(
+            wo, visits_index, scheduling_index, activity_index,
+        )
         wo["_completed_date"] = _resolve_completed_date(
             wo, activity_index, visits_index,
         )
@@ -662,6 +886,23 @@ def fetch_mason_work_order_sweep(period_start, period_end):
                     },
                 )
 
+    # ── Derive activity status for open-bucket WOs ──────────────────
+    # Runs AFTER all bucket assignments are final (including Rentvine
+    # fallback resolution).  Only open-bucket WOs get a status — the
+    # other buckets already convey their state structurally.
+    for wo in all_work_orders:
+        if wo["_mapped_bucket"] == "open":
+            status = _derive_activity_status(wo, activity_index)
+            wo["_activity_status"] = status["status_key"]
+            wo["_activity_status_detail"] = status["detail"]
+            wo["_activity_status_visit_date"] = status["visit_date"]
+            wo["_activity_status_visit_vendor"] = status["visit_vendor"]
+        else:
+            wo["_activity_status"] = None
+            wo["_activity_status_detail"] = None
+            wo["_activity_status_visit_date"] = None
+            wo["_activity_status_visit_vendor"] = None
+
     # ── Enrich join failures with derived dates and address ─────────
     # These are used downstream to match unjoined WOs to portfolios by
     # property address, filtered to the reporting period.
@@ -684,6 +925,7 @@ def fetch_mason_work_order_sweep(period_start, period_end):
         "visits_index": visits_index,
         "activity_index": activity_index,
         "estimates_index": estimates_index,
+        "scheduling_index": scheduling_index,
         "rentvine_lookup": rentvine_lookup,
         "join_failures": join_failures,
     }

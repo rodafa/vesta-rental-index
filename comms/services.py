@@ -365,6 +365,43 @@ def _build_work_order_payload(address_groups, section_label, *, name_re=None, se
                         parts.append("Owner responsibility: owner is performing this work themselves")
                     else:
                         parts.append("Owner responsibility: owner is coordinating their own provider")
+                if wo.get("activity_status_detail"):
+                    visit_date = wo.get("activity_status_visit_date")
+                    if (
+                        visit_date
+                        and send_date
+                        and hasattr(visit_date, "year")
+                    ):
+                        vendor = wo.get("activity_status_visit_vendor", "")
+                        formatted = format_owner_date(visit_date)
+                        if visit_date < send_date:
+                            if vendor:
+                                parts.append(
+                                    f"Current status: Visit with {vendor} was"
+                                    f" scheduled for {formatted}"
+                                    " and has not been completed"
+                                )
+                            else:
+                                parts.append(
+                                    "Current status: Visit was scheduled for"
+                                    f" {formatted}"
+                                    " and has not been completed"
+                                )
+                        else:
+                            if vendor:
+                                parts.append(
+                                    f"Current status: Visit confirmed with"
+                                    f" {vendor} for {formatted}"
+                                )
+                            else:
+                                parts.append(
+                                    f"Current status: Visit confirmed for"
+                                    f" {formatted}"
+                                )
+                    else:
+                        parts.append(
+                            f"Current status: {wo['activity_status_detail']}"
+                        )
                 lines.append(" | ".join(parts))
                 for il in item_lines:
                     lines.append(f"      {il}")
@@ -408,6 +445,43 @@ def _build_work_order_payload(address_groups, section_label, *, name_re=None, se
                         parts.append("Owner responsibility: owner is performing this work themselves")
                     else:
                         parts.append("Owner responsibility: owner is coordinating their own provider")
+                if wo.get("activity_status_detail"):
+                    visit_date = wo.get("activity_status_visit_date")
+                    if (
+                        visit_date
+                        and send_date
+                        and hasattr(visit_date, "year")
+                    ):
+                        vendor = wo.get("activity_status_visit_vendor", "")
+                        formatted = format_owner_date(visit_date)
+                        if visit_date < send_date:
+                            if vendor:
+                                parts.append(
+                                    f"Current status: Visit with {vendor} was"
+                                    f" scheduled for {formatted}"
+                                    " and has not been completed"
+                                )
+                            else:
+                                parts.append(
+                                    "Current status: Visit was scheduled for"
+                                    f" {formatted}"
+                                    " and has not been completed"
+                                )
+                        else:
+                            if vendor:
+                                parts.append(
+                                    f"Current status: Visit confirmed with"
+                                    f" {vendor} for {formatted}"
+                                )
+                            else:
+                                parts.append(
+                                    f"Current status: Visit confirmed for"
+                                    f" {formatted}"
+                                )
+                    else:
+                        parts.append(
+                            f"Current status: {wo['activity_status_detail']}"
+                        )
                 lines.append(" | ".join(parts))
     return "\n".join(lines)
 
