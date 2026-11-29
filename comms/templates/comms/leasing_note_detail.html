@@ -70,6 +70,20 @@
   .prior-week summary::before{content:"▸";font-size:11px;color:var(--ink-faint);transition:transform .15s ease;}
   .prior-week[open] summary::before{transform:rotate(90deg);}
   .prior-week .prior-body{padding:0 18px 14px;}
+
+  .pinned-banner{border-left:4px solid var(--orange);background:#FFF8F0;padding:10px 14px;margin-bottom:6px;}
+  .pinned-banner:last-child{margin-bottom:0;}
+  .note-entry{background:var(--grey-bg);border-radius:var(--r-sm);padding:8px 12px;margin-bottom:6px;}
+  .note-entry:last-child{margin-bottom:0;}
+  .note-meta-line{font-size:12px;color:var(--ink-faint);margin:0 0 4px;}
+  .note-body{margin:0;font-size:13px;line-height:1.5;white-space:pre-wrap;}
+  .note-actions{display:flex;gap:6px;margin-top:6px;}
+  .note-actions form{display:inline;}
+  .btn-xs{font-size:11px;padding:2px 8px;border-radius:4px;border:1px solid var(--line);background:var(--white);color:var(--ink-soft);cursor:pointer;}
+  .btn-xs:hover{background:var(--grey-bg);}
+  .add-note-form textarea{width:100%;min-height:60px;font-size:13px;padding:8px;border:1px solid var(--line);border-radius:var(--r-sm);font-family:inherit;resize:vertical;box-sizing:border-box;}
+  .add-note-form{margin-top:8px;}
+  .add-note-row{display:flex;align-items:center;gap:8px;margin-top:6px;}
 </style>
 </head>
 <body>
@@ -113,6 +127,28 @@
       {% endif %}
     </div>
   </div>
+
+  <!-- Pinned Team Notes Banner -->
+  {% if has_any_pinned %}
+  <div class="card">
+    <div class="card-head">Pinned Notes</div>
+    <div class="card-body" style="padding:12px 18px;">
+      {% for u in units %}
+      {% for pn in u.pinned_notes %}
+      <div class="pinned-banner">
+        <p class="note-meta-line"><strong>{{ u.address }}</strong> &middot; {{ pn.author.username|default:"—" }} &middot; {{ pn.created_at|date:"M j, Y" }}{% if pn.include_in_owner_email %} &middot; <span style="color:var(--green);font-weight:600;">included in email</span>{% endif %}</p>
+        <p class="note-body">{{ pn.body }}</p>
+        <div class="note-actions">
+          <form method="post" action="{% url 'unit-note-pin' note_id=pn.pk %}">{% csrf_token %}<input type="hidden" name="return_to" value="{% url 'leasing-notes-detail' note_id=note.pk %}"><button type="submit" class="btn-xs">Unpin</button></form>
+          <form method="post" action="{% url 'unit-note-toggle-include' note_id=pn.pk %}">{% csrf_token %}<input type="hidden" name="return_to" value="{% url 'leasing-notes-detail' note_id=note.pk %}"><button type="submit" class="btn-xs">{% if pn.include_in_owner_email %}Exclude from email{% else %}Include in email{% endif %}</button></form>
+          <form method="post" action="{% url 'unit-note-archive' note_id=pn.pk %}">{% csrf_token %}<input type="hidden" name="return_to" value="{% url 'leasing-notes-detail' note_id=note.pk %}"><button type="submit" class="btn-xs">Archive</button></form>
+        </div>
+      </div>
+      {% endfor %}
+      {% endfor %}
+    </div>
+  </div>
+  {% endif %}
 
   <!-- Email Preview -->
   <div class="card">
@@ -260,6 +296,43 @@
         <button type="submit" class="btn btn-primary">Save</button>
       </div>
     </form>
+    <!-- Team notes log + Add-note forms (outside the edit form, one per unit) -->
+    {% for u in units %}
+    <div class="card-body" style="border-top:1px solid var(--line);padding-top:10px;">
+      <details>
+        <summary style="font-size:12px;font-weight:600;color:var(--ink-soft);cursor:pointer;padding:4px 0;">{{ u.address }} — Team Notes ({{ u.team_notes|length }})</summary>
+        <div style="margin-top:6px;">
+          {% for tn in u.team_notes %}
+          <div class="note-entry">
+            <p class="note-meta-line">{{ tn.author.username|default:"—" }} &middot; {{ tn.created_at|date:"M j, Y" }}{% if tn.include_in_owner_email %} &middot; <span style="color:var(--green);font-weight:600;">included in email</span>{% endif %}</p>
+            <p class="note-body">{{ tn.body }}</p>
+            <div class="note-actions">
+              <form method="post" action="{% url 'unit-note-pin' note_id=tn.pk %}">{% csrf_token %}<input type="hidden" name="return_to" value="{% url 'leasing-notes-detail' note_id=note.pk %}"><button type="submit" class="btn-xs">Pin</button></form>
+              <form method="post" action="{% url 'unit-note-toggle-include' note_id=tn.pk %}">{% csrf_token %}<input type="hidden" name="return_to" value="{% url 'leasing-notes-detail' note_id=note.pk %}"><button type="submit" class="btn-xs">{% if tn.include_in_owner_email %}Exclude from email{% else %}Include in email{% endif %}</button></form>
+              <form method="post" action="{% url 'unit-note-archive' note_id=tn.pk %}">{% csrf_token %}<input type="hidden" name="return_to" value="{% url 'leasing-notes-detail' note_id=note.pk %}"><button type="submit" class="btn-xs">Archive</button></form>
+            </div>
+          </div>
+          {% empty %}
+          <p style="font-size:12px;color:var(--ink-faint);margin:4px 0;">No team notes.</p>
+          {% endfor %}
+        </div>
+      </details>
+    </div>
+    <div class="card-body add-note-form" style="border-top:1px solid var(--line);padding-top:10px;">
+      <form method="post" action="{% url 'unit-note-add' %}">
+        {% csrf_token %}
+        <input type="hidden" name="return_to" value="{% url 'leasing-notes-detail' note_id=note.pk %}">
+        <input type="hidden" name="leasing_note_id" value="{{ note.pk }}">
+        <input type="hidden" name="unit_id" value="{{ u.uid }}">
+        <label style="font-size:12px;font-weight:600;color:var(--ink-soft);">Add note for {{ u.address }}</label>
+        <textarea name="body" placeholder="Team note…"></textarea>
+        <div class="add-note-row">
+          <label style="font-size:12px;color:var(--ink-soft);"><input type="checkbox" name="is_pinned" value="1"> Pin</label>
+          <button type="submit" class="btn btn-quiet" style="font-size:12px;padding:4px 12px;">Add Note</button>
+        </div>
+      </form>
+    </div>
+    {% endfor %}
     {% else %}
     <div class="card-body">
       <div class="empty">No snapshot data available for this note.</div>

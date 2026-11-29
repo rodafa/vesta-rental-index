@@ -38,4 +38,25 @@ urlpatterns = [
         dashboard_views.leasing_drafts_send,
         name="leasing-drafts-send",
     ),
+    # Unit notes
+    path(
+        "unit-notes/add/",
+        dashboard_views.unit_note_add,
+        name="unit-note-add",
+    ),
+    path(
+        "unit-notes/<int:note_id>/pin/",
+        dashboard_views.unit_note_pin,
+        name="unit-note-pin",
+    ),
+    path(
+        "unit-notes/<int:note_id>/toggle-include/",
+        dashboard_views.unit_note_toggle_include,
+        name="unit-note-toggle-include",
+    ),
+    path(
+        "unit-notes/<int:note_id>/archive/",
+        dashboard_views.unit_note_archive,
+        name="unit-note-archive",
+    ),
 ]

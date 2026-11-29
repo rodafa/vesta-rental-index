@@ -617,6 +617,11 @@ def build_leasing_prompt(
                 date_str = f" on {pc_item['date_display']}" if pc_item.get("date_display") else ""
                 lines.append(f"  Price change: {old} to {new}{date_str}")
 
+        # Team notes (included in owner email, non-archived)
+        for tn_body in ctx.get("team_notes") or []:
+            collapsed = re.sub(r"\s+", " ", tn_body).strip()
+            lines.append(f"  Team note: {collapsed}")
+
         # Market position (from frozen snapshot)
         mkt = ctx.get("market") or {}
         pos = market_position(mkt)
@@ -682,6 +687,14 @@ def build_leasing_prompt(
         "state it in one plain sentence using exactly the dollar figures and date "
         "provided. Do NOT give a reason or motive for the change, and do NOT "
         "predict its effect on leasing activity."
+    )
+    lines.append("")
+    lines.append(
+        "TEAM NOTE RULE: When 'Team note' facts are listed for a unit, state "
+        "each one in plain language using only what the note says. Do NOT add "
+        "reasons, figures, outcomes or dates that are not in the note, and do "
+        "NOT promise or predict future actions beyond what the note states. "
+        'Do NOT use the phrase "we want to be direct with you".'
     )
     lines.append("")
     lines.append(
@@ -1021,6 +1034,20 @@ def generate_portfolio_leasing_note(
         ctx["price_changes"] = _format_price_changes(
             wider_by_unit.get(uid, [])
         )
+
+    # Inject team notes marked "include in owner email" (non-archived).
+    from leasing.models import UnitNote
+
+    team_notes_qs = UnitNote.objects.filter(
+        unit_id__in=unit_ids,
+        include_in_owner_email=True,
+        archived_at__isnull=True,
+    ).order_by("created_at")
+    team_notes_by_unit = {}
+    for tn in team_notes_qs:
+        team_notes_by_unit.setdefault(tn.unit_id, []).append(tn.body)
+    for ctx in unit_contexts:
+        ctx["team_notes"] = team_notes_by_unit.get(ctx["unit_id"], [])
 
     user_prompt = build_leasing_prompt(
         portfolio.name, unit_contexts, period_start, period_end,

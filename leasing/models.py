@@ -1,3 +1,4 @@
+from django.conf import settings
 from django.core.serializers.json import DjangoJSONEncoder
 from django.db import models
 
@@ -495,3 +496,43 @@ class PortfolioLeasingNote(models.Model):
 
     def __str__(self):
         return f"PortfolioLeasingNote: {self.portfolio} ({self.period_start})"
+
+
+class UnitNote(models.Model):
+    """
+    Per-unit team note for leasing review.
+
+    Lives on the unit permanently (not tied to a weekly period).
+    Pinned notes appear as a banner on the review screen.
+    Notes with include_in_owner_email=True are passed to the AI prompt.
+    Archived notes are excluded from both.
+    """
+
+    unit = models.ForeignKey(
+        "core.Unit",
+        on_delete=models.CASCADE,
+        related_name="team_notes",
+    )
+    author = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        null=True,
+        related_name="unit_notes_authored",
+    )
+    body = models.TextField()
+    is_pinned = models.BooleanField(default=False)
+    include_in_owner_email = models.BooleanField(default=False)
+    archived_at = models.DateTimeField(null=True, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ["-created_at"]
+        indexes = [
+            models.Index(
+                fields=["unit", "archived_at"],
+                name="ix_unitnote_unit_archived",
+            ),
+        ]
+
+    def __str__(self):
+        return f"UnitNote {self.pk}: unit {self.unit_id} ({self.created_at})"

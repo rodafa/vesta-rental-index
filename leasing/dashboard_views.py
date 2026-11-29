@@ -6,14 +6,17 @@ from urllib.parse import urlencode
 
 from django.contrib.auth.decorators import login_required
 from django.db.models import Count, Max, Min
-from django.http import HttpResponseForbidden
+from django.http import HttpResponseBadRequest, HttpResponseForbidden
 from django.shortcuts import get_object_or_404, redirect, render
 from django.views.decorators.http import require_GET, require_http_methods, require_POST
+
+from django.utils import timezone
+from django.utils.http import url_has_allowed_host_and_scheme
 
 from comms.models import EmailDraft
 from comms.services import send_draft
 from leasing.email_services import assemble_leasing_drafts
-from leasing.models import PortfolioLeasingNote
+from leasing.models import PortfolioLeasingNote, UnitNote
 from leasing.note_services import check_banned_phrases, prepare_market_for_template, render_leasing_notes_html_from_snapshot
 from leasing.selectors import get_prior_weekly_notes
 
@@ -284,24 +287,42 @@ def _leasing_note_detail(request, note_id):
     ai_intro = (snapshot.get("ai_result") or {}).get("intro", "")
     intro_tone_flags = check_banned_phrases(ai_intro)
 
+    # Load non-archived team notes for units in this note
+    unit_notes_map = {}
+    pinned_notes_by_unit = {}
+    if unit_ids:
+        for un in UnitNote.objects.filter(
+            unit_id__in=unit_ids,
+            archived_at__isnull=True,
+        ).select_related("author"):
+            if un.is_pinned:
+                pinned_notes_by_unit.setdefault(un.unit_id, []).append(un)
+            else:
+                unit_notes_map.setdefault(un.unit_id, []).append(un)
+
     units = []
     for ctx in unit_contexts:
         uid = str(ctx["unit_id"])
+        int_uid = ctx["unit_id"]
         current_text = edited_notes.get(uid) or unit_summaries.get(uid, "")
         current_action = recommended_actions.get(uid, "")
         units.append({
             "uid": uid,
+            "int_uid": int_uid,
             "address": ctx.get("address", f"Unit {uid}"),
             "current_text": current_text,
             "current_action": current_action,
-            "applications": raw_app_map.get(ctx["unit_id"], []),
-            "price_history": price_history_map.get(ctx["unit_id"], []),
+            "applications": raw_app_map.get(int_uid, []),
+            "price_history": price_history_map.get(int_uid, []),
             "market": prepare_market_for_template(ctx.get("market") or {}),
             "tone_flags": check_banned_phrases(current_text)
                          + check_banned_phrases(current_action),
+            "team_notes": unit_notes_map.get(int_uid, []),
+            "pinned_notes": pinned_notes_by_unit.get(int_uid, []),
         })
 
     has_any_market = any(bool(u.get("market")) for u in units)
+    has_any_pinned = any(u["pinned_notes"] for u in units)
 
     period_label = ""
     if note.period_start and note.period_end:
@@ -315,6 +336,7 @@ def _leasing_note_detail(request, note_id):
         "units": units,
         "has_snapshot": bool(unit_contexts),
         "has_any_market": has_any_market,
+        "has_any_pinned": has_any_pinned,
         "notes_html": note.notes_html,
         "period_start": note.period_start,
         "period_end": note.period_end,
@@ -708,3 +730,94 @@ def leasing_drafts_send(request):
         qs_params["error"] = " | ".join(errors)
 
     return redirect(f"/dashboard/leasing-notes/drafts/?{urlencode(qs_params)}")
+
+
+# ---------------------------------------------------------------------------
+# Unit notes — add, pin, toggle include, archive
+# ---------------------------------------------------------------------------
+
+
+def _safe_return_to(request, fallback_url):
+    """Return validated local redirect URL from POST data, or fallback."""
+    return_to = request.POST.get("return_to", "")
+    if return_to and url_has_allowed_host_and_scheme(
+        return_to, allowed_hosts={request.get_host()}, require_https=request.is_secure(),
+    ):
+        return return_to
+    return fallback_url
+
+
+@require_POST
+@login_required
+def unit_note_add(request):
+    """Add a team note to a unit."""
+    if not request.user.can_access("leasing"):
+        return HttpResponseForbidden("Access denied.")
+
+    leasing_note_id = request.POST.get("leasing_note_id")
+    unit_id = request.POST.get("unit_id")
+    body = (request.POST.get("body") or "").strip()
+    fallback = f"/dashboard/leasing-notes/{leasing_note_id}/" if leasing_note_id else "/dashboard/leasing-notes/"
+
+    if not body or not unit_id or not leasing_note_id:
+        return redirect(_safe_return_to(request, fallback))
+
+    # Verify the unit belongs to the leasing note being viewed
+    pln = get_object_or_404(PortfolioLeasingNote, pk=leasing_note_id)
+    snapshot_unit_ids = {
+        ctx["unit_id"]
+        for ctx in (pln.unit_snapshot or {}).get("unit_contexts", [])
+    }
+    try:
+        unit_id_int = int(unit_id)
+    except (ValueError, TypeError):
+        return HttpResponseBadRequest("Invalid unit_id.")
+    if unit_id_int not in snapshot_unit_ids:
+        return HttpResponseForbidden("Unit does not belong to this note.")
+
+    UnitNote.objects.create(
+        unit_id=unit_id,
+        author=request.user,
+        body=body,
+        is_pinned=bool(request.POST.get("is_pinned")),
+    )
+    return redirect(_safe_return_to(request, fallback))
+
+
+@require_POST
+@login_required
+def unit_note_pin(request, note_id):
+    """Toggle pinned state on a unit note."""
+    if not request.user.can_access("leasing"):
+        return HttpResponseForbidden("Access denied.")
+
+    un = get_object_or_404(UnitNote, pk=note_id)
+    un.is_pinned = not un.is_pinned
+    un.save(update_fields=["is_pinned"])
+    return redirect(_safe_return_to(request, "/dashboard/leasing-notes/"))
+
+
+@require_POST
+@login_required
+def unit_note_toggle_include(request, note_id):
+    """Toggle include_in_owner_email on a unit note."""
+    if not request.user.can_access("leasing"):
+        return HttpResponseForbidden("Access denied.")
+
+    un = get_object_or_404(UnitNote, pk=note_id)
+    un.include_in_owner_email = not un.include_in_owner_email
+    un.save(update_fields=["include_in_owner_email"])
+    return redirect(_safe_return_to(request, "/dashboard/leasing-notes/"))
+
+
+@require_POST
+@login_required
+def unit_note_archive(request, note_id):
+    """Archive a unit note (soft-delete)."""
+    if not request.user.can_access("leasing"):
+        return HttpResponseForbidden("Access denied.")
+
+    un = get_object_or_404(UnitNote, pk=note_id)
+    un.archived_at = timezone.now()
+    un.save(update_fields=["archived_at"])
+    return redirect(_safe_return_to(request, "/dashboard/leasing-notes/"))
