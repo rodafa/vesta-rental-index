@@ -15,6 +15,7 @@ from comms.services import send_draft
 from leasing.email_services import assemble_leasing_drafts
 from leasing.models import PortfolioLeasingNote
 from leasing.note_services import check_banned_phrases, prepare_market_for_template, render_leasing_notes_html_from_snapshot
+from leasing.selectors import get_prior_weekly_notes
 
 logger = logging.getLogger(__name__)
 
@@ -306,6 +307,8 @@ def _leasing_note_detail(request, note_id):
     if note.period_start and note.period_end:
         period_label = f"{note.period_start.strftime('%b %d')} \u2013 {note.period_end.strftime('%b %d, %Y')}"
 
+    prior_notes = get_prior_weekly_notes(note.portfolio_id, note.period_start)
+
     return render(request, "comms/leasing_note_detail.html", {
         "note": note,
         "period_label": period_label,
@@ -316,6 +319,7 @@ def _leasing_note_detail(request, note_id):
         "period_start": note.period_start,
         "period_end": note.period_end,
         "intro_tone_flags": intro_tone_flags,
+        "prior_notes": prior_notes,
     })
 
 

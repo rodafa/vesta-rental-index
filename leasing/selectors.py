@@ -418,3 +418,48 @@ def compute_segment_benchmarks(period_end, window_days=90, min_segment=5):
         }
 
     return result
+
+
+# ---------------------------------------------------------------------------
+# Prior weekly notes for the review screen
+# ---------------------------------------------------------------------------
+
+
+def get_prior_weekly_notes(portfolio_id, current_period_start, limit=4):
+    """
+    Return the last *limit* approved PortfolioLeasingNote rows for the same
+    portfolio, excluding the current week.  Single query, no N+1.
+
+    Args:
+        portfolio_id: int — the portfolio whose history we want.
+        current_period_start: date — period_start of the note being reviewed.
+        limit: int — max number of prior weeks to return (default 4).
+
+    Returns:
+        list[dict] ordered most-recent-first, each with:
+            period_start, period_end, is_edited, notes_html
+    """
+    from .models import PortfolioLeasingNote
+
+    notes = (
+        PortfolioLeasingNote.objects
+        .filter(
+            portfolio_id=portfolio_id,
+            period_type="weekly",
+            status="approved",
+            period_start__lt=current_period_start,
+        )
+        .order_by("-period_start")
+        .values("period_start", "period_end", "is_edited", "notes_html")
+        [:limit]
+    )
+
+    return [
+        {
+            "period_start": n["period_start"],
+            "period_end": n["period_end"],
+            "is_edited": n["is_edited"],
+            "notes_html": n["notes_html"],
+        }
+        for n in notes
+    ]

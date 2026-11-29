@@ -62,6 +62,14 @@
 
   .approve-card{display:flex;align-items:center;gap:14px;padding:14px 18px;}
   .approve-card .approve-label{font-size:13px;color:var(--ink-soft);}
+
+  .prior-week{border-bottom:1px solid var(--line);}
+  .prior-week:last-child{border-bottom:none;}
+  .prior-week summary{padding:12px 18px;font-size:13px;font-weight:600;cursor:pointer;display:flex;align-items:center;gap:8px;list-style:none;}
+  .prior-week summary::-webkit-details-marker{display:none;}
+  .prior-week summary::before{content:"▸";font-size:11px;color:var(--ink-faint);transition:transform .15s ease;}
+  .prior-week[open] summary::before{transform:rotate(90deg);}
+  .prior-week .prior-body{padding:0 18px 14px;}
 </style>
 </head>
 <body>
@@ -116,6 +124,33 @@
       <div class="empty">No rendered content yet.</div>
       {% endif %}
     </div>
+  </div>
+
+  <!-- Previous Weeks -->
+  <div class="card">
+    <div class="card-head">Previous Weeks</div>
+    {% if prior_notes %}
+    {% for pn in prior_notes %}
+    <details class="prior-week"{% if forloop.first %} open{% endif %}>
+      <summary>
+        {{ pn.period_start|date:"M d" }} &ndash; {{ pn.period_end|date:"M d, Y" }}
+        <span class="badge badge-approved">Approved</span>
+        {% if pn.is_edited %}<span class="badge badge-edited">Edited</span>{% endif %}
+      </summary>
+      <div class="prior-body">
+        {% if pn.notes_html %}
+        <div class="email-preview">{{ pn.notes_html|safe }}</div>
+        {% else %}
+        <div class="empty">No rendered content.</div>
+        {% endif %}
+      </div>
+    </details>
+    {% endfor %}
+    {% else %}
+    <div class="card-body">
+      <div class="empty">No previous notes.</div>
+    </div>
+    {% endif %}
   </div>
 
   <!-- Market Facts (reviewer-only) -->
