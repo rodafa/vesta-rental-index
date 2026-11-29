@@ -297,7 +297,7 @@ class Command(BaseCommand):
         # --- Market comps budget ---
         # Metered at $0.50/call, 60/day cap. Budget limits total ATTEMPTS
         # (not successes) across the entire run.
-        comps_budget = {"remaining": 25}
+        comps_budget = {"remaining": 30}
 
         # --- Per-unit loop ---
         created_count = 0
