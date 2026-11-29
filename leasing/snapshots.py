@@ -179,14 +179,17 @@ def _fetch_market_comps(unit, period_start, period_end, client, comps_budget):
 
     Guard logic:
     1. Unit must have a rentengine_id.
-    2. Existing snapshot with non-empty market_snapshot → skip (idempotent).
-    3. Budget must have remaining > 0 (or be None for single-unit mode).
-    4. Budget is decremented BEFORE the API call (blast-radius limit on
+    2. Unit must be Available (rentengine_status == "Available").
+    3. Existing snapshot with non-empty market_snapshot → skip (idempotent).
+    4. Budget must have remaining > 0 (or be None for single-unit mode).
+    5. Budget is decremented BEFORE the API call (blast-radius limit on
        attempts, not counter of successes — a failed call still costs $0.50).
     """
     if unit.latitude is None or unit.longitude is None:
         return {}
     if unit.bedrooms is None:
+        return {}
+    if unit.rentengine_status != "Available":
         return {}
 
     # Idempotency: if a snapshot already exists with market_snapshot data,
