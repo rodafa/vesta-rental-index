@@ -128,14 +128,13 @@ class TestPrepareMarketForTemplate:
         assert "$2,000" in out["position_sentence"]
         assert "$2,100" in out["position_sentence"]
         assert "above the median asking rent" in out["position_sentence"]
-        assert "median 10 days on market" in out["position_sentence"]
 
-    def test_position_sentence_omits_dom_when_none(self):
-        """When available_median_dom is None, DOM clause is omitted."""
+    def test_position_sentence_never_includes_dom(self):
+        """DOM is on the tile, not in the verdict sentence."""
         mkt = {
             "available_count": 5,
             "available_median_rent": "2000",
-            "available_median_dom": None,
+            "available_median_dom": 10,
             "off_market_count": 0,
             "our_rent": "2100",
             "our_sqft": 900,
@@ -144,10 +143,10 @@ class TestPrepareMarketForTemplate:
         }
         out = prepare_market_for_template(mkt)
         assert "days on market" not in out["position_sentence"]
-        assert "above the median asking rent" in out["position_sentence"]
+        assert "days listed" not in out["position_sentence"]
 
     def test_position_sentence_at_wording(self):
-        """'at' position uses 'right at the median asking rent'."""
+        """'at' position uses 'in line with the median asking rent'."""
         mkt = {
             "available_count": 5,
             "available_median_rent": "2000",
@@ -159,7 +158,7 @@ class TestPrepareMarketForTemplate:
             "radius_miles": 2,
         }
         out = prepare_market_for_template(mkt)
-        assert "right at the median asking rent" in out["position_sentence"]
+        assert "in line with the median asking rent" in out["position_sentence"]
 
     def test_money_fields_have_commas(self, market_dict, prepared):
         """All money display strings should have thousands separators."""
@@ -461,6 +460,22 @@ def _make_snapshot(market_dict):
     }
 
 
+def _make_snapshot_with_benchmark(market_dict, days_on_market=34):
+    """Build a unit_snapshot with market data AND segment benchmark."""
+    snap = _make_snapshot(market_dict)
+    snap["unit_contexts"][0]["days_on_market"] = days_on_market
+    snap["unit_contexts"][0]["segment_benchmark"] = {
+        "bedrooms": 3,
+        "unit_leads_per_week": 3.0,
+        "unit_showings_per_week": 1.0,
+        "benchmark_leads_per_week": 3.1,
+        "benchmark_showings_per_week": 0.7,
+        "benchmark_avg_dom": 54,
+        "unit_count": 21,
+    }
+    return snap
+
+
 @pytest.mark.django_db
 class TestFragmentRendering:
     """Verify market data renders correctly in the email fragment."""
@@ -473,7 +488,7 @@ class TestFragmentRendering:
         """Heading should include bedroom count and radius."""
         html = render_leasing_notes_html_from_snapshot(_make_snapshot(market_dict))
         assert f"{market_dict['beds']}-Bedroom" in html
-        assert f"{market_dict['radius_miles']} Miles" in html
+        assert f"{market_dict['radius_miles']} Mile" in html
 
     def test_position_sentence_renders_first(self):
         """When position is populated, position_sentence renders as first body line."""
@@ -489,15 +504,13 @@ class TestFragmentRendering:
         }
         html = render_leasing_notes_html_from_snapshot(_make_snapshot(mkt))
         heading_pos = html.find("Market Activity")
-        sentence_pos = html.find("comparable homes are available within")
+        sentence_pos = html.find("comparable homes")
         assert sentence_pos > heading_pos
         assert sentence_pos >= 0, "position_sentence should render"
-        assert "median asking rent of $" in html
         assert "above the median asking rent" in html
-        assert "median 10 days on market" in html
 
-    def test_position_sentence_includes_dom(self):
-        """position_sentence includes DOM clause when available_median_dom is set."""
+    def test_available_tile_shows_dom(self):
+        """Available Now tile shows median DOM as 'X days listed'."""
         mkt = {
             "available_count": 4,
             "available_median_rent": "1800",
@@ -509,7 +522,22 @@ class TestFragmentRendering:
             "radius_miles": 2,
         }
         html = render_leasing_notes_html_from_snapshot(_make_snapshot(mkt))
-        assert "median 7 days on market" in html
+        assert "7 days listed" in html
+
+    def test_available_tile_suppresses_dom_when_none(self):
+        """Available Now tile omits DOM line when available_median_dom is None."""
+        mkt = {
+            "available_count": 4,
+            "available_median_rent": "1800",
+            "available_median_dom": None,
+            "off_market_count": 0,
+            "our_rent": "1500",
+            "our_sqft": 900,
+            "beds": 3,
+            "radius_miles": 2,
+        }
+        html = render_leasing_notes_html_from_snapshot(_make_snapshot(mkt))
+        assert "days listed" not in html
 
     def test_no_separate_available_line(self, market_dict):
         """The old separate 'N comparable homes available · median...' line is gone."""
@@ -520,30 +548,61 @@ class TestFragmentRendering:
     def test_no_position_sentence_when_few_comps(self, market_dict):
         """Fixture has available_count=2 — no position_sentence in output."""
         html = render_leasing_notes_html_from_snapshot(_make_snapshot(market_dict))
-        assert "comparable homes are available within" not in html
+        assert "comparable homes" not in html
 
-    def test_off_market_merged_line(self, market_dict):
-        """Off-market line is a single merged line with dates and median."""
+    def test_off_market_tile_and_section(self, market_dict):
+        """Off-market tile label and section heading both render."""
         html = render_leasing_notes_html_from_snapshot(_make_snapshot(market_dict))
-        assert "came off the market*" in html
-        # Dates and median should be on the same line (merged format)
-        count = market_dict["off_market_count"]
-        assert f"{count} came off the market*" in html
+        assert "Came Off Market*" in html  # tile label
+        assert "Came off the market* this week" in html  # section heading
+
+    def test_off_market_tile_no_asterisk_when_zero(self):
+        """With zero off-market comps the tile asterisk must not appear."""
+        mkt = {
+            "beds": 3,
+            "radius_miles": 2,
+            "our_rent": "2,100",
+            "available_count": 4,
+            "available_median_rent": "2,050",
+            "available_median_dom": 50,
+            "off_market_count": 0,
+            "off_market_median_rent": None,
+            "off_market_median_dom": None,
+            "off_market_window_start": None,
+            "off_market_window_end": None,
+            "came_off_market_in_period": {"count": 0, "examples": []},
+            "new_listings_in_period": {"count": 0, "examples": []},
+            "price_drops_in_period": {"count": 0, "examples": []},
+            "closest_available": [],
+            "apartment_context": None,
+            "position_sentence": None,
+        }
+        html = render_leasing_notes_html_from_snapshot(_make_snapshot(mkt))
+        assert "Came Off Market" in html  # tile still renders
+        assert "*" not in html  # no asterisk anywhere in the fragment
+
+    def test_off_market_date_range_no_asterisk(self, market_dict):
+        """The date range line must not start with an asterisk."""
+        html = render_leasing_notes_html_from_snapshot(_make_snapshot(market_dict))
+        assert "Came off market between" in html
+        # Must not have a leading asterisk — asterisk reserved for footnote
+        assert "*Between" not in html
+        assert "* between" not in html
 
     def test_came_off_example_format(self, market_dict):
-        """Came-off examples render as '{address} · ${rent}' with commas."""
+        """Came-off examples render address and rent."""
         html = render_leasing_notes_html_from_snapshot(_make_snapshot(market_dict))
         for ex in market_dict["came_off_market_in_period"]["examples"]:
             assert ex["address"] in html
             assert f"${_fmt_money(ex['rent'])}" in html
 
     def test_new_listings_format(self, market_dict):
-        """New listings render as '{address} · ${rent} · {dom} days on market'."""
+        """New listings render address, rent, and days."""
         html = render_leasing_notes_html_from_snapshot(_make_snapshot(market_dict))
         for ex in market_dict["new_listings_in_period"]["examples"]:
             assert ex["address"] in html
             assert f"${_fmt_money(ex['rent'])}" in html
-            assert f"{ex['days_on_market']} days on market" in html
+            assert f"{ex['days_on_market']} days" in html
 
     def test_price_drop_values_in_output(self, market_dict):
         """Price drop examples render comma-formatted from and to amounts."""
@@ -569,7 +628,7 @@ class TestFragmentRendering:
         html = render_leasing_notes_html_from_snapshot(_make_snapshot(market_dict))
         start = html.find("Market Activity")
         assert start >= 0
-        end = html.find("Activity vs. Similar Listings", start)
+        end = html.find("This Unit vs Similar Listings", start)
         if end < 0:
             end = len(html)
         market_section = html[start:end]
@@ -581,7 +640,7 @@ class TestFragmentRendering:
         html = render_leasing_notes_html_from_snapshot(_make_snapshot(market_dict))
         start = html.find("Market Activity")
         assert start >= 0, "Market Activity block should be present"
-        end = html.find("Activity vs. Similar Listings", start)
+        end = html.find("This Unit vs Similar Listings", start)
         if end < 0:
             end = len(html)
         market_section = html[start:end]
@@ -592,23 +651,101 @@ class TestFragmentRendering:
         html = render_leasing_notes_html_from_snapshot(_make_snapshot(market_dict))
         start = html.find("Market Activity")
         assert start >= 0
-        end = html.find("Activity vs. Similar Listings", start)
+        end = html.find("This Unit vs Similar Listings", start)
         if end < 0:
             end = len(html)
         market_section = html[start:end]
         assert "leased" not in market_section.lower()
 
     def test_body_lines_use_georgia(self, market_dict):
-        """Body lines in the market block should use Georgia serif, not Helvetica blue."""
+        """Body lines in the market block should use Georgia serif."""
         html = render_leasing_notes_html_from_snapshot(_make_snapshot(market_dict))
         start = html.find("Market Activity")
-        end = html.find("Activity vs. Similar Listings", start)
+        end = html.find("This Unit vs Similar Listings", start)
         if end < 0:
             end = len(html)
         market_section = html[start:end]
         assert "font-family:Georgia,serif" in market_section
-        assert "came off the market" in market_section
 
     def test_empty_market_renders_nothing(self):
         html = render_leasing_notes_html_from_snapshot(_make_snapshot({}))
         assert "Market Activity" not in html
+
+
+# ---------------------------------------------------------------------------
+# Comparison table — "This Unit vs Similar Listings"
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.django_db
+class TestComparisonTable:
+    """Verify the side-by-side comparison table renders correctly."""
+
+    def test_comparison_table_renders(self, market_dict):
+        """Comparison table renders when segment_benchmark is populated."""
+        html = render_leasing_notes_html_from_snapshot(
+            _make_snapshot_with_benchmark(market_dict)
+        )
+        assert "This Unit vs Similar Listings" in html
+        assert "Leads / week" in html
+        assert "Tours / week" in html
+        assert "Days on market" in html
+
+    def test_comparison_table_suppressed_without_benchmark(self, market_dict):
+        """Comparison table does not render when segment_benchmark is empty."""
+        html = render_leasing_notes_html_from_snapshot(_make_snapshot(market_dict))
+        assert "This Unit vs Similar Listings" not in html
+
+    def test_comparison_shows_context_line(self, market_dict):
+        """Context line shows unit count and bedroom count."""
+        html = render_leasing_notes_html_from_snapshot(
+            _make_snapshot_with_benchmark(market_dict)
+        )
+        assert "21 similar 3-bedroom listings" in html
+
+    def test_dom_in_comparison_equals_stat_tile(self, market_dict):
+        """DOM in the comparison table's 'This Unit' column must equal
+        the DOM in the stat tile at the top of the same email."""
+        dom_value = 34
+        snap = _make_snapshot_with_benchmark(market_dict, days_on_market=dom_value)
+        html = render_leasing_notes_html_from_snapshot(snap)
+
+        # Stat tile region: before the Market Activity heading
+        market_start = html.find("Market Activity")
+        assert market_start > 0
+        before_market = html[:market_start]
+        assert str(dom_value) in before_market, (
+            f"Stat tile should display days_on_market={dom_value}"
+        )
+
+        # Comparison table: the "Days on market" row must contain the same value
+        dom_row_start = html.find("Days on market")
+        assert dom_row_start > 0, "Comparison table should have 'Days on market' row"
+        dom_row_end = html.find("</tr>", dom_row_start)
+        dom_row_html = html[dom_row_start:dom_row_end]
+        assert str(dom_value) in dom_row_html, (
+            f"Comparison table 'Days on market' row should contain {dom_value}"
+        )
+
+    def test_dom_changes_with_different_value(self, market_dict):
+        """Both stat tile and comparison table update when DOM changes."""
+        dom_value = 77  # distinctive value
+        snap = _make_snapshot_with_benchmark(market_dict, days_on_market=dom_value)
+        html = render_leasing_notes_html_from_snapshot(snap)
+
+        # Both sections should contain 77
+        market_start = html.find("Market Activity")
+        before_market = html[:market_start]
+        assert "77" in before_market, "Stat tile should show 77"
+
+        dom_row_start = html.find("Days on market")
+        dom_row_end = html.find("</tr>", dom_row_start)
+        dom_row_html = html[dom_row_start:dom_row_end]
+        assert "77" in dom_row_html, "Comparison table should show 77"
+
+    def test_no_pluralization_bug_in_tours(self, market_dict):
+        """The old '1 tours' bug is gone — comparison table uses numeric cells."""
+        snap = _make_snapshot_with_benchmark(market_dict)
+        # unit_showings_per_week=1.0 should NOT produce "1 tours"
+        html = render_leasing_notes_html_from_snapshot(snap)
+        assert "1 tours" not in html

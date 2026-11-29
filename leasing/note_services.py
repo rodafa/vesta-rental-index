@@ -827,21 +827,14 @@ def prepare_market_for_template(market_dict):
     pos = market_position(market_dict)
     out["position"] = pos
     if pos:
-        dom_clause = ""
-        if out.get("available_median_dom") is not None:
-            dom_clause = (
-                f" and a median {out['available_median_dom']} days on market"
-            )
         if pos == "at":
-            qualifier = "right at the median asking rent"
+            qualifier = "in line with"
         else:
-            qualifier = f"{pos} the median asking rent"
+            qualifier = pos
         out["position_sentence"] = (
-            f"{out['available_count']} comparable homes are available within "
-            f"{out['radius_miles']} miles at a median asking rent of "
-            f"${out['available_median_rent']}{dom_clause}. "
-            f"Your listing is advertised at "
-            f"${out['our_rent']}, {qualifier}."
+            f"Your ${out['our_rent']} is {qualifier} the median asking rent "
+            f"(${out['available_median_rent']}) for "
+            f"{out['available_count']} comparable homes."
         )
     else:
         out["position_sentence"] = None
