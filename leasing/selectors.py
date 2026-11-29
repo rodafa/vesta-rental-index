@@ -229,6 +229,7 @@ def compute_since_listed_totals(units, as_of_date, marked_available_dates=None):
             "leads": 0,
             "showings_scheduled": 0,
             "showings_completed": 0,
+            "applications_received": 0,
         }
         for uid in unit_ids_with_dma
     }
