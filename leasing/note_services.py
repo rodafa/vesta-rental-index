@@ -608,6 +608,15 @@ def build_leasing_prompt(
         else:
             lines.append("  Showing feedback: none")
 
+        # Price changes (wider window, may include gap days before period)
+        pcs = ctx.get("price_changes") or []
+        if pcs:
+            for pc_item in pcs:
+                old = f"${pc_item['old_rent']:,.0f}" if pc_item.get("old_rent") is not None else "unknown"
+                new = f"${pc_item['new_rent']:,.0f}" if pc_item.get("new_rent") is not None else "unknown"
+                date_str = f" on {pc_item['date_display']}" if pc_item.get("date_display") else ""
+                lines.append(f"  Price change: {old} to {new}{date_str}")
+
         # Market position (from frozen snapshot)
         mkt = ctx.get("market") or {}
         pos = market_position(mkt)
@@ -666,6 +675,13 @@ def build_leasing_prompt(
         "like 'we want to be direct', 'to be honest', 'frankly', 'I want to be "
         "upfront', or similar. State facts plainly — the directness should be "
         "implicit, never announced."
+    )
+    lines.append("")
+    lines.append(
+        "PRICE CHANGE RULE: When a 'Price change' fact is listed for a unit, "
+        "state it in one plain sentence using exactly the dollar figures and date "
+        "provided. Do NOT give a reason or motive for the change, and do NOT "
+        "predict its effect on leasing activity."
     )
     lines.append("")
     lines.append(
@@ -879,7 +895,7 @@ def generate_portfolio_leasing_note(
       - "generated" — note written to DB
     """
     from core.models import Unit
-    from leasing.models import PortfolioLeasingNote, UnitLeasingSnapshot
+    from leasing.models import PortfolioLeasingNote, UnitLeasingSnapshot, UnitPriceChange
 
     # Units in this portfolio that are Available or Waitlist
     units = list(
@@ -974,6 +990,37 @@ def generate_portfolio_leasing_note(
             unit, snapshot_map[unit.pk], prior_map.get(unit.pk), period_end,
         )
         unit_contexts.append(ctx)
+
+    # Widen the price-change window so a change is reported in the first
+    # note drafted after it happens.  Start date = day after the most
+    # recent approved note's period_end (or period_start if none exists).
+    from leasing.selectors import get_prior_weekly_notes
+
+    prior_approved = get_prior_weekly_notes(portfolio.id, period_start, limit=1)
+    if prior_approved:
+        pc_start = prior_approved[0]["period_end"] + timedelta(days=1)
+    else:
+        pc_start = period_start
+
+    unit_ids = [u.pk for u in eligible_units]
+    wider_pcs = list(
+        UnitPriceChange.objects.filter(
+            unit_id__in=unit_ids,
+            detected_date__range=(pc_start, period_end),
+        ).order_by("detected_at")
+    )
+    wider_by_unit = {}
+    for pc in wider_pcs:
+        wider_by_unit.setdefault(pc.unit_id, []).append({
+            "old_rent": str(pc.old_rent),
+            "new_rent": str(pc.new_rent),
+            "detected_date": pc.detected_date.isoformat(),
+        })
+    for ctx in unit_contexts:
+        uid = ctx["unit_id"]
+        ctx["price_changes"] = _format_price_changes(
+            wider_by_unit.get(uid, [])
+        )
 
     user_prompt = build_leasing_prompt(
         portfolio.name, unit_contexts, period_start, period_end,
