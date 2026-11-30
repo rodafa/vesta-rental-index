@@ -31,6 +31,9 @@ _APPLICATION_UUID = "c9927e92-5c41-4c33-8a9e-8dbd6312eeb6"
 _LATE_RENT_UUID = "75d01712-66f5-44fe-9595-f571e2449896"
 _OFFBOARDING_UUID = "ee35a777-a854-47d4-82c1-87d022926783"
 
+_TENANT_TERMINATION_UUID = "1995357a-d9da-415e-9aa6-dd9d060f651c"
+_MOVED_OUT_STILL_PAYING_UUID = "ec503f59-790a-4ad0-a62f-0d54c08d691e"
+
 
 # ── Stage Framing Map ───────────────────────────────────────────────────────
 # Key: (process_type_uuid, stage_name) → plain-English string
@@ -116,6 +119,18 @@ STAGE_FRAMING: dict[tuple[str, str], str] = {
     (_OFFBOARDING_UUID, "Financial & Data Closeout"): "we're completing the financial and records closeout",
     (_OFFBOARDING_UUID, "Physical & Final Handoff"): "we're completing the final handoff",
     (_OFFBOARDING_UUID, "Completed"): "the off-boarding is complete",
+
+    # -- Tenant Termination --
+    (_TENANT_TERMINATION_UUID, "Early Termination / Breaking Lease"): "the resident is ending their lease early and we're preparing for turnover",
+    (_TENANT_TERMINATION_UUID, "Completed"): "the resident's early lease termination is complete",
+
+    # -- Moved Out Still Paying --
+    (_MOVED_OUT_STILL_PAYING_UUID, "Moved Out Still Paying"): "the former resident has moved out and still owes a balance",
+    (_MOVED_OUT_STILL_PAYING_UUID, "Completed"): "the former resident's outstanding balance has been resolved",
+    (_MOVED_OUT_STILL_PAYING_UUID, "Cancelled"): "the former resident's outstanding balance has been written off",
+
+    # -- 07 Late Rent -- additional stages --
+    (_LATE_RENT_UUID, "Vacated"): "the resident has vacated with rent still owed",
 }
 
 
@@ -125,10 +140,15 @@ STAGE_FRAMING: dict[tuple[str, str], str] = {
 RESOLVED_STAGES: frozenset[tuple[str, str]] = frozenset({
     (_LATE_RENT_UUID, "Payment Made in Full - During 5-Day Notice"),
     (_LATE_RENT_UUID, "Payment Made in Full - After 5 Day Notice"),
+    (_LATE_RENT_UUID, "Payment Made in Full - 6th and 12th"),
+    (_LATE_RENT_UUID, "Payment Made in Full - After the 12th"),
     (_MOVE_OUT_UUID, "Tenant Moved Out - Move Out 100% Done"),
     (_MOVE_OUT_LEGACY_UUID, "Deposited Resolved Tenant 100% Closed Out"),
     (_OFFBOARDING_UUID, "Completed"),
     (_RENEWAL_UUID, "Tenant Not Renewing"),
+    (_TENANT_TERMINATION_UUID, "Completed"),
+    (_MOVED_OUT_STILL_PAYING_UUID, "Completed"),
+    (_MOVED_OUT_STILL_PAYING_UUID, "Cancelled"),
 })
 
 

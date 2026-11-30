@@ -264,8 +264,14 @@ class TestClassifyProcesses:
             assert call_args[0][0] == "leadsimple_unknown_process_type"
             assert call_args[1]["extra"]["process_type_id"] == "ffffffff-ffff-ffff-ffff-ffffffffffff"
 
-    def test_all_13_uuids_mapped(self):
-        assert len(PROCESS_TYPE_MAP) == 13
+    def test_no_unmapped_process_types(self):
+        """Every UUID in PROCESS_TYPE_MAP has category and target keys."""
+        for uuid, mapping in PROCESS_TYPE_MAP.items():
+            assert "category" in mapping, f"{uuid} missing 'category'"
+            assert "target" in mapping, f"{uuid} missing 'target'"
+            assert isinstance(mapping["target"], frozenset), f"{uuid} target not frozenset"
+        # Smoke check: map is non-empty
+        assert len(PROCESS_TYPE_MAP) > 0
 
     def test_duplicate_normalization(self):
         """Both '06 Lease Renewals' and '070 Lease Renewals' map to 'renewal'."""
@@ -773,7 +779,7 @@ class TestBuildTasksIndex:
 
 
 class TestDualTargetMap:
-    def test_all_13_uuids_monthly(self):
+    def test_all_uuids_monthly(self):
         """Every process type in the map has 'monthly' in its target."""
         for uuid, mapping in PROCESS_TYPE_MAP.items():
             assert "monthly" in mapping["target"], (

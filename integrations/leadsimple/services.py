@@ -77,6 +77,14 @@ PROCESS_TYPE_MAP = {
         "category": "offboarding",
         "target": frozenset({"monthly"}),
     },  # 10 Property Off Boarding
+    "1995357a-d9da-415e-9aa6-dd9d060f651c": {
+        "category": "move_out",
+        "target": frozenset({"monthly"}),
+    },  # Tenant Termination
+    "ec503f59-790a-4ad0-a62f-0d54c08d691e": {
+        "category": "moved_out_still_paying",
+        "target": frozenset({"monthly"}),
+    },  # Moved Out Still Paying
 }
 
 
@@ -174,6 +182,8 @@ def classify_processes(processes):
 
 TASK_THRESHOLD = 3  # "more than 2 completed tasks" → count must be >= 3
 HIGH_STAKES_CATEGORIES = frozenset({"late_rent", "move_out", "offboarding"})
+STANDING_CATEGORIES = HIGH_STAKES_CATEGORIES | frozenset({"moved_out_still_paying"})
+PRE_START_STAGES = frozenset({"Backlog"})
 
 
 def count_tasks_completed_in_period(tasks, period_start_et, period_end_et):
@@ -198,42 +208,68 @@ def count_tasks_completed_in_period(tasks, period_start_et, period_end_et):
     return count
 
 
+def _is_standing(process, category, pt_id, stage_name):
+    """
+    True when the process is an open standing situation.
+
+    A standing situation is an open process (no closed_at) that is NOT at a
+    resolved stage and either has 'evict' in its stage name or belongs to
+    a STANDING_CATEGORIES category.
+    """
+    if process.get("closed_at"):
+        return False
+    if (pt_id, stage_name) in RESOLVED_STAGES:
+        return False
+    if stage_name in PRE_START_STAGES:
+        return False
+    if "evict" in stage_name.lower():
+        return True
+    return category in STANDING_CATEGORIES
+
+
 def is_reportable(process, tasks_index, period_start_et, period_end_et):
     """
     Determine whether a process is reportable for the monthly note.
 
-    A process is reportable if ANY of:
-    - created_at falls within the period
-    - closed_at falls within the period
-    - completed task count >= TASK_THRESHOLD (3) for normal categories
-    - For HIGH_STAKES categories at an ONGOING stage: >= 1 completed task
+    Returns a truthy reason string if reportable, empty string if not:
+    - "created_in_period"    -- process was created during the month
+    - "closed_in_period"     -- process was closed during the month
+    - "standing"             -- open standing situation (eviction,
+                                high-stakes, moved-out-still-paying)
+    - "high_stakes_activity" -- HIGH_STAKES category with >= 1 task
+    - "task_activity"        -- normal category with >= TASK_THRESHOLD tasks
+    - ""                     -- not reportable
 
-    A process at a RESOLVED stage (any category) is reportable ONLY if
-    created_at or closed_at falls in the period — task activity alone is
-    not sufficient.  Prevents already-resolved outcomes from resurfacing
-    due to housekeeping tasks.
+    A process at a RESOLVED stage is reportable ONLY via created/closed in
+    period — neither standing nor task activity can resurface it.
     """
     # Check created_at in period
     created_et = _parse_dt_et(process.get("created_at"))
     if created_et and period_start_et <= created_et <= period_end_et:
-        return True
+        return "created_in_period"
 
     # Check closed_at in period
     closed_et = _parse_dt_et(process.get("closed_at"))
     if closed_et and period_start_et <= closed_et <= period_end_et:
-        return True
+        return "closed_in_period"
 
-    # Resolved stages: if neither created_at nor closed_at fell in this
-    # period (checked above), residual task activity should not pull the
-    # process back into the note.  Applies to ALL categories.
+    # Extract classification fields used by remaining checks
     pt = process.get("process_type") or {}
     pt_id = pt.get("id") or process.get("process_type_id") or ""
     stage_name = (process.get("stage") or {}).get("name", "")
+    category = process.get("category", "")
+
+    # Standing situation (checked before the resolved-stage gate because
+    # _is_standing already rejects resolved stages internally)
+    if _is_standing(process, category, pt_id, stage_name):
+        return "standing"
+
+    # Resolved stages: residual task activity should not pull the process
+    # back into the note.
     if (pt_id, stage_name) in RESOLVED_STAGES:
-        return False
+        return ""
 
     # Check task activity
-    category = process.get("category", "")
     proc_id = process.get("id", "")
     proc_tasks = tasks_index.get(proc_id, [])
     completed_count = count_tasks_completed_in_period(
@@ -241,9 +277,13 @@ def is_reportable(process, tasks_index, period_start_et, period_end_et):
     )
 
     if category in HIGH_STAKES_CATEGORIES:
-        return completed_count >= 1
+        if completed_count >= 1:
+            return "high_stakes_activity"
+        return ""
 
-    return completed_count >= TASK_THRESHOLD
+    if completed_count >= TASK_THRESHOLD:
+        return "task_activity"
+    return ""
 
 
 # ---------------------------------------------------------------------------
