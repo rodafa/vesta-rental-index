@@ -457,14 +457,12 @@ def _is_recurring(wo):
     """
     Return True when the work order should be treated as recurring.
 
-    Matches: workOrderType == "recurring", starts with "inspection",
-    or source == "mason:recurring".
+    Matches: workOrderType == "recurring" or source == "mason:recurring".
     """
     wo_type = (wo.get("workOrderType") or "").lower()
     source = (wo.get("source") or "").lower()
     return (
         wo_type == "recurring"
-        or wo_type.startswith("inspection")
         or source == "mason:recurring"
     )
 
@@ -500,6 +498,12 @@ def _has_cadence(wo):
     """Return True when the description contains a scheduling cadence phrase."""
     desc = wo.get("description") or ""
     return bool(_CADENCE_DESC.search(desc))
+
+
+def _is_inspection(wo):
+    """Return True when the work order is an inspection of any kind."""
+    wo_type = (wo.get("workOrderType") or "").lower()
+    return wo_type.startswith("inspection")
 
 
 def _resolve_work_performed_note(wo_id, visits_index):
@@ -800,6 +804,7 @@ def fetch_mason_work_order_sweep(period_start, period_end):
         wo["_is_recurring"] = _is_recurring(wo)
         wo["_is_lawn_ish"] = _is_lawn_ish(wo)
         wo["_has_cadence"] = _has_cadence(wo)
+        wo["_is_inspection"] = _is_inspection(wo)
         wo["_work_order_type"] = (wo.get("workOrderType") or "").lower()
 
         mason_status = (wo.get("status") or "").lower().strip()

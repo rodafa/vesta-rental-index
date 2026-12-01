@@ -945,7 +945,7 @@ def _build_single_portfolio_prompt(section, period_start):
             for wo in mason_completed:
                 loc = wo["address"]
                 if wo.get("unit_number"):
-                    loc = f"{loc}, Unit {wo['unit_number']}"
+                    loc = f"{loc} - {wo['unit_number']}"
                 parts.append(f"{loc}: {wo['description']}")
                 parts.append(f"  Completed: {wo['completed_date']}")
                 if wo.get("work_performed_note"):
@@ -959,7 +959,7 @@ def _build_single_portfolio_prompt(section, period_start):
             for wo in mason_open:
                 loc = wo["address"]
                 if wo.get("unit_number"):
-                    loc = f"{loc}, Unit {wo['unit_number']}"
+                    loc = f"{loc} - {wo['unit_number']}"
                 parts.append(f"{loc}: {wo['description']}")
                 parts.append(f"  Status: {wo['status']}")
                 if wo.get("open_since"):
@@ -973,7 +973,7 @@ def _build_single_portfolio_prompt(section, period_start):
             for wo in mason_deferred:
                 loc = wo["address"]
                 if wo.get("unit_number"):
-                    loc = f"{loc}, Unit {wo['unit_number']}"
+                    loc = f"{loc} - {wo['unit_number']}"
                 parts.append(f"{loc}: {wo['description']}")
                 parts.append(f"  Cancelled: {wo['cancelled_date']}")
                 if wo.get("cancel_reason"):
@@ -993,7 +993,7 @@ def _build_single_portfolio_prompt(section, period_start):
         for wo in mason_open:
             loc = wo["address"]
             if wo.get("unit_number"):
-                loc = f"{loc}, Unit {wo['unit_number']}"
+                loc = f"{loc} - {wo['unit_number']}"
             sched = (
                 f", scheduled for {wo['scheduled_date']}"
                 if wo.get("scheduled_date")
@@ -1006,7 +1006,7 @@ def _build_single_portfolio_prompt(section, period_start):
         for wo in mason_deferred:
             loc = wo["address"]
             if wo.get("unit_number"):
-                loc = f"{loc}, Unit {wo['unit_number']}"
+                loc = f"{loc} - {wo['unit_number']}"
             reason = wo.get("cancel_reason", "")
             reason_text = f" ({reason})" if reason else ""
             watch_items.append(
