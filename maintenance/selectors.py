@@ -1036,14 +1036,20 @@ def _is_safety_or_habitability(local_wo):
 def _completed_in_period(wo, completed_date, local_wo, period_start, period_end):
     """Return the effective completion date if the WO completed in the period.
 
-    Uses exactly ONE date to avoid a job appearing in two months' notes:
-    - If the local WorkOrder has ``date_closed``, use it exclusively.
-    - Otherwise fall back to the Mason visit-derived ``completed_date``.
+    Uses exactly ONE date to avoid a job appearing in two months' notes.
+    Priority: Mason work_done event → local date_closed → Mason visit-derived date.
 
     Returns the chosen date only if it falls in the period, else None.
     """
-    local_closed = local_wo.date_closed if local_wo else None
-    effective = local_closed if local_closed else completed_date
+    from maintenance.mason_selectors import _parse_date
+    from maintenance.work_order_dates import completed_event_date
+
+    fact = {
+        "sc_work_done_date": wo.get("_sc_work_done_date"),
+        "local_date_closed": local_wo.date_closed.isoformat() if (local_wo and local_wo.date_closed) else None,
+        "completed_date": completed_date.isoformat() if completed_date else None,
+    }
+    effective = _parse_date(completed_event_date(fact))
     if effective and period_start <= effective <= period_end:
         return effective
     return None
@@ -1062,17 +1068,20 @@ def get_portfolio_mason_maintenance_facts(
 
         {
             "completed": [{address, unit_number, description, work_performed_note,
-                           completed_date, cost, rentvine_id}, ...],
+                           completed_date, cost, rentvine_id, created_at,
+                           sc_work_done_date, local_date_closed}, ...],
             "deferred": [{address, unit_number, description, cancelled_date,
-                          cancel_reason}, ...],
+                          cancel_reason, rentvine_id, sc_cancelled_date,
+                          local_date_closed, created_at}, ...],
             "open": [{address, unit_number, description, status, open_since,
-                      scheduled_date}, ...],
+                      scheduled_date, rentvine_id, created_at}, ...],
             "cost_facts": {rentvine_id: Decimal, ...},
             "join_failures": [{description, propertyAddress, mason_status}, ...],
             "_has_data": bool,
         }
     """
     from maintenance.mason_selectors import _parse_date
+    from maintenance.work_order_dates import cancelled_event_date
 
     all_mason_wos = mason_sweep["work_orders"]
 
@@ -1144,6 +1153,9 @@ def get_portfolio_mason_maintenance_facts(
                         "completed_date": str(effective),
                         "cost": wo_cost,
                         "rentvine_id": rv_id,
+                        "created_at": (wo.get("createdAt") or "")[:10],
+                        "sc_work_done_date": wo.get("_sc_work_done_date"),
+                        "local_date_closed": local_wo.date_closed.isoformat() if (local_wo and local_wo.date_closed) else None,
                     })
             continue
 
@@ -1158,6 +1170,8 @@ def get_portfolio_mason_maintenance_facts(
                 "status": "scheduled" if bucket == "scheduled" else "open",
                 "open_since": open_since,
                 "scheduled_date": str(sched) if sched else None,
+                "rentvine_id": rv_id,
+                "created_at": (wo.get("createdAt") or "")[:10],
             })
         elif bucket == "completed":
             effective = _completed_in_period(
@@ -1179,11 +1193,17 @@ def get_portfolio_mason_maintenance_facts(
                     "completed_date": str(effective),
                     "cost": wo_cost,
                     "rentvine_id": rv_id,
+                    "created_at": (wo.get("createdAt") or "")[:10],
+                    "sc_work_done_date": wo.get("_sc_work_done_date"),
+                    "local_date_closed": local_wo.date_closed.isoformat() if (local_wo and local_wo.date_closed) else None,
                 })
         elif bucket == "cancelled":
-            # One-date rule: local date_closed wins, else Mason cancelled_date
-            local_closed = local_wo.date_closed if local_wo else None
-            effective_cancel = local_closed if local_closed else cancelled_date
+            cancel_fact = {
+                "sc_cancelled_date": wo.get("_sc_cancelled_date"),
+                "local_date_closed": local_wo.date_closed.isoformat() if (local_wo and local_wo.date_closed) else None,
+                "cancelled_date": cancelled_date.isoformat() if cancelled_date else None,
+            }
+            effective_cancel = _parse_date(cancelled_event_date(cancel_fact))
             # 90-day lookback so deferred items persist across months
             deferred_start = period_end - timedelta(days=90)
             if effective_cancel and deferred_start <= effective_cancel <= period_end:
@@ -1195,6 +1215,10 @@ def get_portfolio_mason_maintenance_facts(
                         "description": desc,
                         "cancelled_date": str(effective_cancel),
                         "cancel_reason": reason,
+                        "rentvine_id": rv_id,
+                        "sc_cancelled_date": wo.get("_sc_cancelled_date"),
+                        "local_date_closed": local_wo.date_closed.isoformat() if (local_wo and local_wo.date_closed) else None,
+                        "created_at": (wo.get("createdAt") or "")[:10],
                     })
 
     # Build cost_facts for dollar validator

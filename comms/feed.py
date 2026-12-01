@@ -173,12 +173,12 @@ def recommendation_event(fact):
     )
 
 
-def from_process_fact(fact):
+def from_process_fact(fact, category=""):
     """Normalize a LeadSimple pipeline process fact dict into a FeedEvent."""
     address = fact.get("address", "")
     unit_number = fact.get("unit_number", "")
     process_id = fact.get("process_id", "")
-    category = fact.get("category", "")
+    category = category or fact.get("category", "")
     stage_name = fact.get("stage_name", "")
     status_line = fact.get("status_line", "")
     created_at = fact.get("created_at")
@@ -192,7 +192,7 @@ def from_process_fact(fact):
     if fragments:
         parts.extend(fragments)
 
-    fact_text = " | ".join(parts)
+    fact_text = f"[{process_id}] " + " | ".join(parts)
 
     if closed_at:
         # Closed process — extract date portion
@@ -420,7 +420,8 @@ def render_feed_block(feed_events):
     lines = ["=== Feed ==="]
     for ev in feed_events:
         loc = ev.location
-        lines.append(f"- {ev.date} | {loc} | {ev.kind} | {ev.fact_text}")
+        clean = " ".join(ev.fact_text.split())
+        lines.append(f"- {ev.date} | {loc} | {ev.kind} | {clean}")
     return "\n".join(lines)
 
 
@@ -434,9 +435,10 @@ def render_watching_block(watching_events):
     lines = ["=== Watching ==="]
     for ev in watching_events:
         loc = ev.location
+        clean = " ".join(ev.fact_text.split())
         parts = [f"- {loc} | {ev.kind}"]
-        if ev.fact_text and ev.fact_text != ev.kind:
-            parts.append(f" | {ev.fact_text}")
+        if clean and clean != ev.kind:
+            parts.append(f" | {clean}")
         if ev.since:
             parts.append(f" | since {ev.since}")
         lines.append("".join(parts))

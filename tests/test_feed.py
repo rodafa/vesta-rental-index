@@ -490,3 +490,66 @@ def test_open_pointer_carries_short_description():
     assert pointer.fact_text == "A very long work order description that goes on and on"
     assert pointer.fact_text != ev.fact_text  # not the full text with status etc.
     assert len(pointer.fact_text) <= 60
+
+
+# =====================================================================
+# 8. Stage 3b — process fact [ID] prefix and category param
+# =====================================================================
+
+def test_process_fact_text_starts_with_id():
+    """from_process_fact must prefix fact_text with [process_id]."""
+    fact = _process_fact(process_id="9001")
+    ev = from_process_fact(fact)
+    assert ev.fact_text.startswith("[9001] ")
+
+
+def test_process_category_param_sets_kind():
+    """Passing category= to from_process_fact overrides fact's category for kind."""
+    fact = _process_fact()
+    ev = from_process_fact(fact, category="renewal")
+    assert ev.kind == "renewal"
+
+
+def test_watching_only_process_line_carries_id():
+    """Open process created before month → Watching only, [ID] in fact_text."""
+    fact = _process_fact(process_id="7777", created_at="2026-09-15T10:00:00-05:00")
+    ev = from_process_fact(fact)
+    feed, watching = build_feed([ev], PERIOD_START, PERIOD_END)
+    assert len(feed) == 0
+    assert len(watching) == 1
+    assert "[7777]" in watching[0].fact_text
+
+
+# =====================================================================
+# 9. Stage 3b-FIX — renderer normalization
+# =====================================================================
+
+def test_render_feed_line_is_single_line_for_multiline_text():
+    """Feed renderer collapses newlines/tabs in fact_text to spaces."""
+    ev = FeedEvent(
+        "2026-11-05", "100 Main St", "A", "completed",
+        "Fixed door\n\n-------\nmason: x", "done", "mason", "mason:99",
+    )
+    block = render_feed_block([ev])
+    # Header + one event line = two lines total
+    event_lines = block.split("\n")[1:]
+    assert len(event_lines) == 1
+    assert "\n" not in event_lines[0]
+    assert "Fixed door" in event_lines[0]
+    assert "mason: x" in event_lines[0]
+
+
+def test_render_watching_line_is_single_line_for_multiline_text():
+    """Watching renderer collapses newlines/tabs in fact_text to spaces."""
+    ev = FeedEvent(
+        None, "100 Main St", "A", "open",
+        "Leaking pipe\n\n-------\nmason: y", "open", "mason", "mason:88",
+        since="2026-10-01",
+    )
+    block = render_watching_block([ev])
+    # Header + one event line = two lines total
+    event_lines = block.split("\n")[1:]
+    assert len(event_lines) == 1
+    assert "\n" not in event_lines[0]
+    assert "Leaking pipe" in event_lines[0]
+    assert "mason: y" in event_lines[0]

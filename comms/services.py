@@ -867,7 +867,7 @@ def _owner_greeting_name(owner):
     return "there"
 
 
-from comms.feed import _contains_recommendation  # noqa: E402
+from comms.feed import render_feed_block, render_watching_block  # noqa: E402
 
 
 def _build_single_portfolio_prompt(section, period_start):
@@ -903,7 +903,7 @@ def _build_single_portfolio_prompt(section, period_start):
         '- Use first person plural ("We", "Our team").',
         "- NEVER expose numeric task counts or work-order counts.",
         "- Dollar figures may appear ONLY if they exactly match a figure in "
-        "the Cost Facts or the Lease Facts. Never compute, total, or estimate.",
+        "the Cost Facts or a rent amount shown in the Watching block. Never compute, total, or estimate.",
         "- Do not combine separate facts into a claim the facts don't state "
         '(e.g. "three units turned over simultaneously").',
         "- No internal operations language: no \"recall\", no vendor QA detail "
@@ -922,100 +922,16 @@ def _build_single_portfolio_prompt(section, period_start):
     # ── Mason maintenance facts ──────────────────────────────────────
     mason = section.get("mason_maintenance", {})
     mason_completed = mason.get("completed", [])
-    mason_deferred = mason.get("deferred", [])
-    mason_open = mason.get("open", [])
     cost_facts = mason.get("cost_facts", {})
     has_unattributed = section.get("has_unattributed_costs", False)
 
     if mason.get("_has_data"):
-        parts.append("=== Maintenance Facts ===")
-        parts.append("")
-
-        if mason_completed:
-            parts.append("--- Completed ---")
-            for wo in mason_completed:
-                loc = wo["address"]
-                if wo.get("unit_number"):
-                    loc = f"{loc} - {wo['unit_number']}"
-                parts.append(f"{loc}: {wo['description']}")
-                parts.append(f"  Completed: {wo['completed_date']}")
-                if wo.get("work_performed_note"):
-                    parts.append(f"  Work performed: {wo['work_performed_note']}")
-                if wo.get("cost") is not None:
-                    parts.append(f"  Cost: ${wo['cost']:,.2f}")
-                parts.append("")
-
-        if mason_open:
-            parts.append("--- Open at Period End ---")
-            for wo in mason_open:
-                loc = wo["address"]
-                if wo.get("unit_number"):
-                    loc = f"{loc} - {wo['unit_number']}"
-                parts.append(f"{loc}: {wo['description']}")
-                parts.append(f"  Status: {wo['status']}")
-                if wo.get("open_since"):
-                    parts.append(f"  Open since: {wo['open_since']}")
-                if wo.get("scheduled_date"):
-                    parts.append(f"  Scheduled: {wo['scheduled_date']}")
-                parts.append("")
-
-        if mason_deferred:
-            parts.append("--- Deferred / Closed Without Work ---")
-            for wo in mason_deferred:
-                loc = wo["address"]
-                if wo.get("unit_number"):
-                    loc = f"{loc} - {wo['unit_number']}"
-                parts.append(f"{loc}: {wo['description']}")
-                parts.append(f"  Cancelled: {wo['cancelled_date']}")
-                if wo.get("cancel_reason"):
-                    parts.append(f"  Reason: {wo['cancel_reason']}")
-                parts.append("")
-
         # Cost facts for dollar validator
         if cost_facts:
             parts.append("=== Cost Facts ===")
             for wo in mason_completed:
                 if wo.get("cost") is not None and wo.get("rentvine_id"):
                     parts.append(f"${wo['cost']:,.2f} — {wo['description']}")
-            parts.append("")
-
-        # Watch list facts
-        watch_items = []
-        for wo in mason_open:
-            loc = wo["address"]
-            if wo.get("unit_number"):
-                loc = f"{loc} - {wo['unit_number']}"
-            sched = (
-                f", scheduled for {wo['scheduled_date']}"
-                if wo.get("scheduled_date")
-                else ""
-            )
-            watch_items.append(
-                f"{loc}: {wo['description']} — open since "
-                f"{wo.get('open_since', 'unknown')}{sched}."
-            )
-        for wo in mason_deferred:
-            loc = wo["address"]
-            if wo.get("unit_number"):
-                loc = f"{loc} - {wo['unit_number']}"
-            reason = wo.get("cancel_reason", "")
-            reason_text = f" ({reason})" if reason else ""
-            watch_items.append(
-                f"{loc}: {wo['description']} — deferred{reason_text}."
-            )
-        # Tech recommendations from completion notes
-        for wo in mason_completed:
-            note = wo.get("work_performed_note", "")
-            if note and _contains_recommendation(note):
-                parts_desc = wo["description"][:60]
-                watch_items.append(
-                    f"Technician recommendation from {parts_desc}: \"{note}\""
-                )
-
-        if watch_items:
-            parts.append("=== Watch List Facts ===")
-            for item in watch_items:
-                parts.append(f"- {item}")
             parts.append("")
 
     else:
@@ -1042,79 +958,23 @@ def _build_single_portfolio_prompt(section, period_start):
             "a specific work order."
         )
 
+    # ── Feed and Watching blocks ─────────────────────────────────────
+    feed_events = section.get("feed_events", [])
+    watching_events = section.get("watching_events", [])
+    if feed_events:
+        parts.append("")
+        parts.append(render_feed_block(feed_events))
+    if watching_events:
+        watching_text = render_watching_block(watching_events)
+        if watching_text:
+            parts.append("")
+            parts.append(watching_text)
+
     maint_narrative = section.get("maintenance_narrative_source", "")
     if maint_narrative:
         parts.append("")
         parts.append("=== Weekly Maintenance Notes Sent This Month ===")
         parts.append(maint_narrative)
-
-    # Pipeline activity — structured facts
-    pipeline = section.get("pipeline", {})
-    by_category = pipeline.get("processes_by_category", {})
-    if by_category:
-        parts.append("")
-        parts.append("=== Process Facts ===")
-        for cat_key, procs in by_category.items():
-            label = CATEGORY_LABELS.get(cat_key, cat_key.replace("_", " ").title())
-            parts.append(f"\n--- {label} ---")
-            for p in procs:
-                proc_id = p.get("process_id", "")
-                address = p.get("address", "")
-                unit_num = p.get("unit_number", "")
-                status_line = p.get("status_line", "")
-                activity_band = p.get("activity_band", "")
-                fragments = p.get("surfaced_fragments", [])
-
-                loc = address
-                if unit_num:
-                    loc = f"{address}, Unit {unit_num}"
-
-                fact_parts = [f"[{proc_id}] {loc}"]
-                if status_line:
-                    fact_parts.append(f"  Status: {status_line}")
-                if activity_band:
-                    fact_parts.append(f"  Activity: {activity_band}")
-                if fragments:
-                    fact_parts.append(f"  Details: {'; '.join(fragments)}")
-
-                parts.append("\n".join(fact_parts))
-    else:
-        parts.append("Pipeline: No processes to report.")
-
-    # Lease facts
-    lease_facts = section.get("lease_facts", {})
-    lf_dated = lease_facts.get("dated_events", [])
-    lf_standing = lease_facts.get("standing_situations", [])
-    if lf_dated or lf_standing:
-        parts.append("")
-        parts.append("=== Lease Facts ===")
-        if lf_dated:
-            parts.append("")
-            parts.append("--- Dated Events ---")
-            for evt in lf_dated:
-                loc = evt["address"]
-                if evt.get("unit_number"):
-                    loc = f"{loc} - {evt['unit_number']}"
-                label = {
-                    "notice_given": "Notice given",
-                    "moved_out": "Moved out",
-                    "lease_started": "New lease started",
-                    "lease_renewed": "Lease renewed",
-                }.get(evt["type"], evt["type"])
-                d_str = evt["date"].strftime("%b %d").replace(" 0", " ")
-                parts.append(f"{loc}: {label} on {d_str}.")
-        if lf_standing:
-            parts.append("")
-            parts.append("--- Standing Situations ---")
-            for sit in lf_standing:
-                loc = sit["address"]
-                if sit.get("unit_number"):
-                    loc = f"{loc} - {sit['unit_number']}"
-                mo_str = sit["expected_move_out_date"].strftime("%b %d").replace(" 0", " ")
-                line = f"{loc}: Notice on file, expected move-out {mo_str}."
-                if sit.get("rent_amount"):
-                    line += f" Current rent ${sit['rent_amount']:,.2f}."
-                parts.append(line)
 
     leasing_narrative = section.get("leasing_narrative_source", "")
     if leasing_narrative:
@@ -1838,6 +1698,41 @@ def build_portfolio_section(
         )
         financials = {}
 
+    pipeline = get_portfolio_pipeline_data(
+        portfolio, period_start, period_end,
+        prefetched_processes=prefetched_processes,
+        prefetched_tasks_index=prefetched_tasks_index,
+    )
+    lease_facts = get_portfolio_lease_facts(portfolio, period_start, period_end)
+
+    # Build chronological feed events from all fact sources
+    from comms.feed import (
+        from_mason_fact, recommendation_event, from_process_fact,
+        from_lease_fact, build_feed,
+    )
+
+    events = []
+    for f in mason_maintenance.get("completed", []):
+        events.append(from_mason_fact(f, "completed"))
+        rec = recommendation_event(f)
+        if rec is not None:
+            events.append(rec)
+    for f in mason_maintenance.get("open", []):
+        events.append(from_mason_fact(f, "open"))
+    for f in mason_maintenance.get("deferred", []):
+        events.append(from_mason_fact(f, "deferred"))
+    for cat_key, procs in pipeline.get("processes_by_category", {}).items():
+        for p in procs:
+            events.append(from_process_fact(p, category=cat_key))
+    for e in lease_facts.get("dated_events", []):
+        events.append(from_lease_fact(e, "dated"))
+    for s in lease_facts.get("standing_situations", []):
+        events.append(from_lease_fact(s, "standing"))
+
+    feed_events, watching_events = build_feed(
+        events, period_start.isoformat(), period_end.isoformat(),
+    )
+
     return {
         "portfolio_name": portfolio.name,
         "display_name": get_portfolio_display_name(portfolio),
@@ -1849,12 +1744,11 @@ def build_portfolio_section(
         "has_unattributed_costs": has_unattributed_costs,
         "maintenance_narrative_source": maintenance_narrative_source,
         "leasing_narrative_source": leasing_narrative_source,
-        "pipeline": get_portfolio_pipeline_data(
-            portfolio, period_start, period_end,
-            prefetched_processes=prefetched_processes,
-            prefetched_tasks_index=prefetched_tasks_index,
-        ),
-        "lease_facts": get_portfolio_lease_facts(portfolio, period_start, period_end),
+        "pipeline": pipeline,
+        "lease_facts": lease_facts,
+        "mason_available": bool(mason_sweep),
+        "feed_events": feed_events,
+        "watching_events": watching_events,
         "unit_count": len(units_list),
         "units": units_list,
     }
@@ -2161,8 +2055,9 @@ def generate_monthly_notes(
                 # Check if any section has data
                 if (
                     section.get("financials")
-                    or section.get("maintenance", {}).get("_has_data")
-                    or section.get("pipeline", {}).get("_has_data")
+                    or section.get("feed_events")
+                    or section.get("watching_events")
+                    or (not section.get("mason_available") and section.get("maintenance", {}).get("_has_data"))
                 ):
                     has_any_data = True
 
@@ -2521,10 +2416,9 @@ def generate_portfolio_notes(
             # Check if this portfolio has any data worth reporting
             has_data = bool(
                 section.get("financials")
-                or section.get("maintenance", {}).get("_has_data")
-                or section.get("mason_maintenance", {}).get("_has_data")
-                or section.get("pipeline", {}).get("_has_data")
-                or section.get("lease_facts", {}).get("_has_data")
+                or section.get("feed_events")
+                or section.get("watching_events")
+                or (not section.get("mason_available") and section.get("maintenance", {}).get("_has_data"))
             )
             if not has_data:
                 logger.info(
