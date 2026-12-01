@@ -309,6 +309,31 @@ def _resolve_cancelled_date(wo, activity_index):
     return None
 
 
+def _resolve_sc_status_date(wo_id, activity_index, target_status):
+    """Return the MOST RECENT status_changed date for *target_status*.
+
+    Scans all activity_index events for *wo_id* where
+    eventType == "status_changed" and details.newStatus == target_status.
+    Returns "YYYY-MM-DD" string ([:10] slice of createdAt) or None.
+    """
+    logs = activity_index.get(wo_id, [])
+    best = None
+    for log in logs:
+        event_type = log.get("eventType") or log.get("type") or ""
+        if event_type != "status_changed":
+            continue
+        details = log.get("details") or {}
+        new_status = details.get("newStatus") or details.get("to") or ""
+        if new_status != target_status:
+            continue
+        ts = log.get("createdAt") or log.get("timestamp") or ""
+        if ts and len(ts) >= 10:
+            ts_date = ts[:10]
+            if best is None or ts_date > best:
+                best = ts_date
+    return best
+
+
 def _derive_activity_status(wo, activity_index):
     """Derive ONE structured status for an open-bucket work order.
 
@@ -795,6 +820,12 @@ def fetch_mason_work_order_sweep(period_start, period_end):
             wo, activity_index, visits_index,
         )
         wo["_cancelled_date"] = _resolve_cancelled_date(wo, activity_index)
+        wo["_sc_work_done_date"] = _resolve_sc_status_date(
+            wo.get("id"), activity_index, "work_done",
+        )
+        wo["_sc_cancelled_date"] = _resolve_sc_status_date(
+            wo.get("id"), activity_index, "cancelled",
+        )
         wo["_work_performed_note"] = _resolve_work_performed_note(
             wo.get("id"), visits_index,
         )

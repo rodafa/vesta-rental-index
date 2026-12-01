@@ -867,16 +867,7 @@ def _owner_greeting_name(owner):
     return "there"
 
 
-_RECOMMENDATION_RE = re.compile(
-    r"recommend|suggest|advise|should\s+(?:be\s+)?replac|"
-    r"needs?\s+(?:to\s+be\s+)?replac|consider\s+replac",
-    re.IGNORECASE,
-)
-
-
-def _contains_recommendation(text):
-    """Return True when a work-performed note contains a tech recommendation."""
-    return bool(_RECOMMENDATION_RE.search(text))
+from comms.feed import _contains_recommendation  # noqa: E402
 
 
 def _build_single_portfolio_prompt(section, period_start):
