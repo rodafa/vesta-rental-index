@@ -41,3 +41,6 @@ Operating rules for Claude Code in this repo. Read `ARCHITECTURE.md` for the ful
 - NEVER run `generate_*` management commands or anything that calls the Anthropic API unless explicitly asked in that message.
 - When a prompt says PROPOSE-BEFORE-BUILD or "stop after the plan," present the plan and STOP. Do not write or edit any files until Rodrigo explicitly approves.
 - When asked to diagnose before fixing, report the evidence first (actual values, not hypotheses), then stop.
+- After editing any file, re-read it and paste raw `findstr` output proving the old text is gone. "Applied" or "Done" without that output is not an answer. A diff proposed in an earlier message is not evidence that the write happened.
+- Run verification commands directly, not wrapped in `powershell.exe -Command`. The nested quoting silently mangles the search pattern, the command reports no hits, and the check never actually ran.
+- Never design against a docstring, a comment, or an assumption about an API payload. Print the raw payload and design against what it actually contains. Three separate builds in Nov 2026 failed this way: a unit-matching rule requiring a prefix the source never sends, an owner filter on a `contactTypeID` field that does not exist, and test fixtures inventing an underscore format where the real data uses colons.
