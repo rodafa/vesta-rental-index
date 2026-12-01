@@ -306,7 +306,7 @@ class TestAddressDriftFixInService:
 
 class TestLinkOwnersFromPortfolioContacts:
     @pytest.mark.django_db
-    def test_links_owner_to_portfolio(self):
+    def test_sets_owner_on_portfolio(self):
         import json
         from core.models import Owner, Portfolio
         from integrations.rentvine.services import link_owners_from_portfolio_contacts
@@ -318,14 +318,37 @@ class TestLinkOwnersFromPortfolioContacts:
             raw_data={
                 "portfolio": {
                     "contacts": json.dumps([
-                        {"contactID": "1084", "contactTypeID": "1"},
-                        {"contactID": "9999", "contactTypeID": "1"},  # non-existent
+                        {"contactID": "1084", "percentOwned": "100", "percentDistributed": "100", "name": "Jane Owner"},
                     ])
                 }
             },
         )
 
-        result = link_owners_from_portfolio_contacts()
-        assert result["linked"] == 1
-        assert result["skipped"] == 1
+        result = link_owners_from_portfolio_contacts(dry_run=False)
+        assert len(result["added"]) == 1
+        assert result["added"][0]["portfolio"] == "Test Portfolio"
         assert portfolio in owner.portfolios.all()
+
+    @pytest.mark.django_db
+    def test_skips_portfolio_when_owner_unresolved(self):
+        import json
+        from core.models import Owner, Portfolio
+        from integrations.rentvine.services import link_owners_from_portfolio_contacts
+
+        Owner.objects.create(rentvine_contact_id=1084, name="Jane Owner")
+        portfolio = Portfolio.objects.create(
+            rentvine_id=42,
+            name="Test Portfolio",
+            raw_data={
+                "portfolio": {
+                    "contacts": json.dumps([
+                        {"contactID": "1084", "percentOwned": "50", "percentDistributed": "50", "name": "Jane Owner"},
+                        {"contactID": "9999", "percentOwned": "50", "percentDistributed": "50", "name": "Unknown Owner"},
+                    ])
+                }
+            },
+        )
+
+        result = link_owners_from_portfolio_contacts(dry_run=False)
+        assert result["skipped"]["unresolved_owner"] == ["Test Portfolio"]
+        assert not portfolio.owners.exists()

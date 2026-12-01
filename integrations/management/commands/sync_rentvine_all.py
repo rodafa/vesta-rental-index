@@ -139,16 +139,26 @@ class Command(BaseCommand):
                     ))
                     results["bills"] = {"error": str(exc)}
 
-        # Final owner-portfolio link pass (idempotent safety net)
-        if not dry_run and "portfolios" not in skip:
+        # Owner-portfolio M2M: replace stale links from raw_data contacts
+        if "portfolios" not in skip:
             self.stdout.write(f"\n{'='*50}")
             self.stdout.write("Linking owners to portfolios...")
             self.stdout.write(f"{'='*50}")
-            link_result = link_owners_from_portfolio_contacts()
+            link_result = link_owners_from_portfolio_contacts(dry_run=dry_run)
+            total_skipped = sum(len(v) for v in link_result["skipped"].values())
+            mode = "DRY RUN" if dry_run else "LIVE"
             self.stdout.write(self.style.SUCCESS(
-                f"Owner-portfolio links: {link_result['linked']} linked, "
-                f"{link_result['skipped']} skipped"
+                f"Owner-portfolio links ({mode}): "
+                f"{link_result['examined']} examined, "
+                f"{total_skipped} skipped, "
+                f"{link_result['unchanged']} unchanged, "
+                f"{len(link_result['added'])} added, "
+                f"{len(link_result['removed'])} removed"
             ))
+            for item in link_result["removed"]:
+                self.stdout.write(self.style.WARNING(
+                    f"  REMOVE: {item['portfolio']}: {', '.join(item['owners'])}"
+                ))
 
         total_elapsed = time.time() - overall_start
         self.stdout.write(f"\n{'='*50}")

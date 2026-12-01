@@ -162,13 +162,7 @@ class OwnerSyncService(_BaseSyncService):
                 else:
                     updated_count += 1
 
-                # Link to portfolios if portfolio IDs are present
-                portfolio_ids = record.get("portfolioIDs") or record.get("portfolio_ids") or []
-                if isinstance(portfolio_ids, (list, tuple)) and portfolio_ids:
-                    portfolios = Portfolio.objects.filter(rentvine_id__in=portfolio_ids)
-                    if portfolios.exists():
-                        owner = Owner.objects.get(rentvine_contact_id=rentvine_contact_id)
-                        owner.portfolios.set(portfolios)
+                # Owner-portfolio M2M is maintained by link_owners_from_portfolio_contacts().
 
             except Exception as exc:
                 msg = f"Error syncing owner record: {exc}"
@@ -936,64 +930,151 @@ class PortfolioStatementSyncService(_BaseSyncService):
         }
 
 
-def link_owners_from_portfolio_contacts():
+def link_owners_from_portfolio_contacts(*, dry_run=True):
     """
-    Parse Portfolio.raw_data.portfolio.contacts to link Owners to Portfolios.
+    Set the Owner-Portfolio M2M from Portfolio.raw_data.portfolio.contacts.
 
     RentVine's owner API doesn't return portfolioIDs, but the portfolio API
     stores contacts as a JSON string in raw_data.portfolio.contacts:
-      [{"contactID": "1084", "contactTypeID": "1", ...}, ...]
+      [{"contactID": "1084", "percentOwned": "100", "percentDistributed": "100", "name": "Jane Owner"}, ...]
 
-    contactTypeID=1 = Owner. We match contactID to Owner.rentvine_contact_id.
-    Returns counts dict.
+    There is no type field; every entry is an owner contact. We match
+    contactID to Owner.rentvine_contact_id.
+
+    Uses portfolio.owners.set() to replace stale links. If any owner contact
+    fails to resolve, the portfolio is skipped entirely to avoid silently
+    dropping a real owner.
+
+    Args:
+        dry_run: If True (default), compute changes but write nothing.
+
+    Returns summary dict.
     """
-    linked = 0
-    skipped = 0
+    examined = 0
+    unchanged = 0
+    skipped = {
+        "no_contacts_field": [],
+        "bad_json": [],
+        "empty_contacts": [],
+        "unresolved_owner": [],
+    }
+    added = []
+    removed = []
 
     for portfolio in Portfolio.objects.all():
-        contacts_raw = (
-            portfolio.raw_data.get("portfolio", {}).get("contacts")
-        )
-        if not contacts_raw:
+        examined += 1
+        pf_label = portfolio.name or f"rv#{portfolio.rentvine_id}"
+
+        # ── Extract and validate contacts ────────────────────────
+        contacts, skip_reason = _extract_owner_contacts(portfolio)
+        if skip_reason:
+            skipped[skip_reason].append(pf_label)
+            logger.warning(
+                "owner_link_skip",
+                extra={
+                    "portfolio_id": portfolio.pk,
+                    "portfolio": pf_label,
+                    "reason": skip_reason,
+                },
+            )
             continue
 
-        if isinstance(contacts_raw, str):
-            try:
-                contacts = json.loads(contacts_raw)
-            except (json.JSONDecodeError, TypeError):
-                logger.warning(
-                    "Portfolio %s: invalid contacts JSON", portfolio.rentvine_id
-                )
-                continue
-        else:
-            contacts = contacts_raw
-
-        if not isinstance(contacts, list):
-            continue
-
+        # ── Collect contact IDs (all entries are owner contacts) ──
+        owner_contact_ids = []
         for contact in contacts:
-            contact_id_str = contact.get("contactID")
-            if not contact_id_str:
+            cid_str = contact.get("contactID")
+            if not cid_str:
                 continue
-
             try:
-                contact_id = int(contact_id_str)
+                owner_contact_ids.append(int(cid_str))
             except (ValueError, TypeError):
                 continue
 
-            try:
-                owner = Owner.objects.get(rentvine_contact_id=contact_id)
-                owner.portfolios.add(portfolio)
-                linked += 1
-            except Owner.DoesNotExist:
-                skipped += 1
-                logger.debug(
-                    "Owner contact %d not found for portfolio %s",
-                    contact_id,
-                    portfolio.rentvine_id,
-                )
 
-    return {"linked": linked, "skipped": skipped}
+        # ── Resolve every owner — all or nothing ─────────────────
+        resolved = []
+        for cid in owner_contact_ids:
+            try:
+                resolved.append(Owner.objects.get(rentvine_contact_id=cid))
+            except Owner.DoesNotExist:
+                skipped["unresolved_owner"].append(pf_label)
+                logger.warning(
+                    "owner_link_skip",
+                    extra={
+                        "portfolio_id": portfolio.pk,
+                        "portfolio": pf_label,
+                        "reason": "unresolved_owner",
+                        "contact_id": cid,
+                    },
+                )
+                break
+
+        if len(resolved) != len(owner_contact_ids):
+            continue
+
+        # ── Compare against current links ────────────────────────
+        new_pks = {o.pk for o in resolved}
+        current_pks = set(portfolio.owners.values_list("pk", flat=True))
+
+        pks_to_add = new_pks - current_pks
+        pks_to_remove = current_pks - new_pks
+
+        if not pks_to_add and not pks_to_remove:
+            unchanged += 1
+            continue
+
+        if pks_to_add:
+            names = [o.name or f"pk={o.pk}" for o in resolved if o.pk in pks_to_add]
+            added.append({"portfolio": pf_label, "owners": names})
+        if pks_to_remove:
+            names = [
+                o.name or f"pk={o.pk}"
+                for o in Owner.objects.filter(pk__in=pks_to_remove)
+            ]
+            removed.append({"portfolio": pf_label, "owners": names})
+
+        if not dry_run:
+            portfolio.owners.set(resolved)
+
+    total_skipped = sum(len(v) for v in skipped.values())
+    logger.info(
+        "owner_link_sync",
+        extra={
+            "dry_run": dry_run,
+            "examined": examined,
+            "skipped": total_skipped,
+            "unchanged": unchanged,
+            "added_count": len(added),
+            "removed_count": len(removed),
+        },
+    )
+    return {
+        "dry_run": dry_run,
+        "examined": examined,
+        "skipped": skipped,
+        "unchanged": unchanged,
+        "added": added,
+        "removed": removed,
+    }
+
+
+def _extract_owner_contacts(portfolio):
+    """Return (contacts_list, skip_reason). Exactly one is None."""
+    raw_data = portfolio.raw_data or {}
+    pf_data = raw_data.get("portfolio") or {}
+    contacts_raw = pf_data.get("contacts")
+    if not contacts_raw:
+        return None, "no_contacts_field"
+    if isinstance(contacts_raw, str):
+        try:
+            contacts = json.loads(contacts_raw)
+        except (json.JSONDecodeError, TypeError):
+            return None, "bad_json"
+    else:
+        contacts = contacts_raw
+    if not isinstance(contacts, list) or not contacts:
+        return None, "empty_contacts"
+    return contacts, None
 
 
 def _is_entity_owner(owner):
