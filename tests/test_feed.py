@@ -10,6 +10,8 @@ from comms.feed import (
     from_process_fact,
     build_maintenance_text_index,
     maintenance_fact_text,
+    _shorten,
+    _humanize_category,
     from_lease_fact,
     from_leasing_snapshots,
     build_feed,
@@ -483,17 +485,24 @@ def test_completed_without_recommendation_returns_none():
 
 
 def test_open_pointer_carries_short_description():
-    """Watching pointer for open item inside month carries short description."""
+    """Watching pointer for open item inside month carries shortened text from text_index."""
     fact = _mason_open_fact(
-        description="A very long work order description that goes on and on",
+        work_order_number="12345",
         open_since="2026-11-05",
     )
-    ev = from_mason_fact(fact, "open")
+    text_index = {
+        "12345": {
+            "title": "Replace kitchen faucet and disposal unit",
+            "ai_summary": "",
+            "vendor_name": "",
+            "date_closed": None,
+        },
+    }
+    ev = from_mason_fact(fact, "open", text_index=text_index)
     feed, watching = build_feed([ev], PERIOD_START, PERIOD_END)
     assert len(watching) == 1
     pointer = watching[0]
-    # fact_text should be the first pipe-segment (the description), truncated to 60
-    assert pointer.fact_text == "A very long work order description that goes on and on"
+    assert pointer.fact_text == "Replace kitchen faucet and disposal unit"
     assert pointer.fact_text != ev.fact_text  # not the full text with status etc.
     assert len(pointer.fact_text) <= 60
 
@@ -1357,3 +1366,153 @@ def test_fact_text_never_raises():
     assert maintenance_fact_text(None, None, None, None) == "maintenance work"
     # int as text_index
     assert maintenance_fact_text("1", "2026-11-01", "Plumbing", 42) == "plumbing work"
+
+
+def test_mason_fact_with_text_index():
+    """from_mason_fact with text_index produces title and summary in fact_text."""
+    fact = _mason_completed_fact(
+        work_order_number="100749",
+        completed_date="2026-11-15",
+        sc_work_done_date="2026-11-15",
+        cost=2257.50,
+    )
+    text_index = {
+        "100749": {
+            "title": "Driveway gravel regrade and drainage",
+            "ai_summary": "KW EarthWorx redistributed displaced gravel.",
+            "vendor_name": "KW EarthWorx",
+            "date_closed": "2026-11-15",
+        },
+    }
+    ev = from_mason_fact(fact, "completed", text_index=text_index)
+    assert "Driveway gravel regrade and drainage" in ev.fact_text
+    assert "KW EarthWorx redistributed displaced gravel" in ev.fact_text
+    assert "cost: $2,257.50" in ev.fact_text
+
+
+def test_mason_fact_fallback_to_category():
+    """from_mason_fact with empty text_index falls back to category text."""
+    fact = _mason_open_fact(
+        work_order_number="99999",
+        category="plumbing",
+    )
+    ev = from_mason_fact(fact, "open", text_index={})
+    assert "plumbing work" in ev.fact_text
+    assert "Broken window" not in ev.fact_text  # raw description absent
+
+
+def test_mason_fact_never_contains_raw_description():
+    """from_mason_fact output never contains the raw description field."""
+    sentinel = "SENTINEL_RAW_DESCRIPTION_DO_NOT_LEAK"
+    fact = _mason_completed_fact(
+        description=sentinel,
+        work_order_number="100",
+        completed_date="2026-11-15",
+        sc_work_done_date="2026-11-15",
+    )
+    text_index = {
+        "100": {
+            "title": "Fix roof leak",
+            "ai_summary": "Vendor patched the leak.",
+            "vendor_name": "Vendor",
+            "date_closed": "2026-11-15",
+        },
+    }
+    ev = from_mason_fact(fact, "completed", text_index=text_index)
+    assert sentinel not in ev.fact_text
+
+
+def test_shorten_never_cuts_mid_word():
+    """_shorten cuts at the last space before the limit, never mid-word."""
+    text = "The quick brown fox jumps over the lazy dog"
+    # Limit falls mid-word ("ov|er") → backs up to end of "jumps"
+    assert _shorten(text, 27) == "The quick brown fox jumps"
+    # Limit falls on a word boundary → clean cut
+    assert _shorten(text, 25) == "The quick brown fox jumps"
+    # Short text unchanged
+    assert _shorten("hello", 60) == "hello"
+    # No spaces: hard cut at limit
+    assert _shorten("abcdefghij", 5) == "abcde"
+    # Never exceeds limit
+    for limit in range(1, len(text)):
+        assert len(_shorten(text, limit)) <= limit
+
+
+def test_humanize_category():
+    """_humanize_category turns vendorType into human-readable text."""
+    assert _humanize_category("plumbing") == "plumbing"
+    assert _humanize_category("general_maintenance") == "general maintenance"
+    assert _humanize_category("carpet_cleaning") == "carpet cleaning"
+    assert _humanize_category("chimney_fireplace") == "chimney fireplace"
+    assert _humanize_category("none") == ""
+    assert _humanize_category("other_specify") == ""
+    assert _humanize_category("other") == ""
+    assert _humanize_category("unknown") == ""
+    assert _humanize_category("") == ""
+    assert _humanize_category(None) == ""
+    assert _humanize_category(42) == ""
+
+
+def test_mason_fact_category_general_maintenance():
+    """from_mason_fact with empty index and vendorType general_maintenance."""
+    fact = _mason_open_fact(
+        work_order_number="99999",
+        category="general_maintenance",
+    )
+    ev = from_mason_fact(fact, "open", text_index={})
+    assert "general maintenance work" in ev.fact_text
+
+
+def test_require_matching_date_missing_date_closed():
+    """require_matching_date with no date_closed returns title alone."""
+    idx = {
+        "200": {
+            "title": "Propane fireplace inspection",
+            "ai_summary": "Environmental Chimney is scheduled to inspect on December 8th.",
+            "vendor_name": "Environmental Chimney",
+            "date_closed": None,
+        },
+    }
+    result = maintenance_fact_text("200", "2026-11-25", "Maintenance", idx,
+                                   require_matching_date=True)
+    assert result == "Propane fireplace inspection"
+    assert "scheduled to inspect" not in result
+
+
+def test_require_matching_date_with_matching_dates():
+    """require_matching_date with matching dates includes the summary."""
+    idx = {
+        "300": {
+            "title": "Driveway gravel regrade",
+            "ai_summary": "KW EarthWorx redistributed displaced gravel.",
+            "vendor_name": "KW EarthWorx",
+            "date_closed": "2026-11-15",
+        },
+    }
+    result = maintenance_fact_text("300", "2026-11-15", "Maintenance", idx,
+                                   require_matching_date=True)
+    assert "Driveway gravel regrade" in result
+    assert "KW EarthWorx redistributed" in result
+
+
+def test_title_only_never_includes_summary():
+    """title_only=True never appends ai_summary."""
+    idx = {
+        "400": {
+            "title": "Exterior painting",
+            "ai_summary": "Wilson AAX Painting LLC completed the full exterior painting.",
+            "vendor_name": "Wilson AAX Painting LLC",
+            "date_closed": "2026-11-20",
+        },
+    }
+    result = maintenance_fact_text("400", "2026-11-20", "Maintenance", idx,
+                                   title_only=True)
+    assert result == "Exterior painting"
+    assert "Wilson AAX" not in result
+
+
+def test_title_only_fallback_to_category():
+    """title_only=True with no index entry still returns category fallback."""
+    result = maintenance_fact_text("99999", "2026-11-01", "Plumbing", {},
+                                   title_only=True)
+    assert result == "plumbing work"

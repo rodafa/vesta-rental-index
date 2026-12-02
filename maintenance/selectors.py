@@ -1131,6 +1131,9 @@ def get_portfolio_mason_maintenance_facts(
         desc = (wo.get("description") or "").strip()
         bucket = wo["_mapped_bucket"]
         rv_id = wo.get("_rentvine_id")
+        pms = wo.get("pms") or {}
+        wo_number = str(pms.get("workOrderNumber") or "")
+        category = (wo.get("workOrderReview") or {}).get("vendorType") or ""
 
         completed_date = _parse_date(wo.get("_completed_date"))
         cancelled_date = _parse_date(wo.get("_cancelled_date"))
@@ -1148,6 +1151,8 @@ def get_portfolio_mason_maintenance_facts(
                     completed.append({
                         "address": address,
                         "unit_number": unit_number,
+                        "work_order_number": wo_number,
+                        "category": category,
                         "description": desc,
                         "work_performed_note": wo.get("_work_performed_note") or "",
                         "completed_date": str(effective),
@@ -1166,6 +1171,8 @@ def get_portfolio_mason_maintenance_facts(
             open_wos.append({
                 "address": address,
                 "unit_number": unit_number,
+                "work_order_number": wo_number,
+                "category": category,
                 "description": desc,
                 "status": "scheduled" if bucket == "scheduled" else "open",
                 "open_since": open_since,
@@ -1182,6 +1189,8 @@ def get_portfolio_mason_maintenance_facts(
                 completed.append({
                     "address": address,
                     "unit_number": unit_number,
+                    "work_order_number": wo_number,
+                    "category": category,
                     "description": desc,
                     "work_performed_note": wo.get("_work_performed_note") or "",
                     "completed_date": str(effective),
@@ -1206,6 +1215,8 @@ def get_portfolio_mason_maintenance_facts(
                     deferred.append({
                         "address": address,
                         "unit_number": unit_number,
+                        "work_order_number": wo_number,
+                        "category": category,
                         "description": desc,
                         "cancelled_date": str(effective_cancel),
                         "cancel_reason": reason,

@@ -86,13 +86,9 @@ property has more than one unit). Order most-serious-first.
 operational changes this month." Use "units" not "properties."
 - Portfolio-level maintenance line
 
-Weekly maintenance notes: when provided under "Weekly Maintenance Notes Sent \
-This Month", draw specific details (vendors, items repaired, resolutions) to \
-make the maintenance portion concrete instead of generic. These notes are \
-already-approved content the owner has seen — treat them as factual source. \
-Do not re-list every item; synthesize into a concise monthly summary. Follow \
-all existing rules: no dollar figures, no work-order counts in prose, no \
-invented details, same voice and sentence-length discipline.
+Maintenance: each Feed line already carries the date, the location and what was \
+done. State it once, in the past tense for completed work. Use the cost shown \
+and no other figure; never add a date that is not on the line.
 
 Leasing: a price_change line in the Feed states the old and new rent; mention \
 it once, as a fact. A listing_status line in Watching gives the current asking \
@@ -788,19 +784,6 @@ def _build_monthly_prompt_portfolio(portfolio_sections, owner_name, period_start
     return "\n".join(parts)
 
 
-def _strip_notes_html(raw_html):
-    """Strip HTML tags from a maintenance/leasing notes_html fragment to plain text."""
-    import html as html_module
-    import re
-
-    from django.utils.html import strip_tags
-
-    if not raw_html:
-        return ""
-    text = re.sub(r"<br\s*/?>|</?p\s*/?>|<hr\s*/?>", " ", raw_html, flags=re.IGNORECASE)
-    return re.sub(r"\s+", " ", html_module.unescape(strip_tags(text))).strip()
-
-
 def _get_portfolio_display_identifier(portfolio_name, units_list):
     """Return the street address for single-property portfolios, else the portfolio name."""
     distinct_addresses = sorted({
@@ -863,7 +846,7 @@ def _owner_greeting_name(owner):
     return "there"
 
 
-from comms.feed import render_feed_block, render_watching_block  # noqa: E402
+from comms.feed import render_feed_block, render_watching_block, maintenance_fact_text, _humanize_category, build_maintenance_text_index  # noqa: E402
 
 
 def _build_single_portfolio_prompt(section, period_start):
@@ -920,6 +903,7 @@ def _build_single_portfolio_prompt(section, period_start):
     mason_completed = mason.get("completed", [])
     cost_facts = mason.get("cost_facts", {})
     has_unattributed = section.get("has_unattributed_costs", False)
+    text_index = section.get("text_index", {})
 
     if mason.get("_has_data"):
         # Cost facts for dollar validator
@@ -927,7 +911,12 @@ def _build_single_portfolio_prompt(section, period_start):
             parts.append("=== Cost Facts ===")
             for wo in mason_completed:
                 if wo.get("cost") is not None and wo.get("rentvine_id"):
-                    parts.append(f"${wo['cost']:,.2f} — {wo['description']}")
+                    label = maintenance_fact_text(
+                        wo.get("work_order_number"), None,
+                        _humanize_category(wo.get("category")), text_index,
+                        title_only=True,
+                    )
+                    parts.append(f"${wo['cost']:,.2f} — {label}")
             parts.append("")
 
     else:
@@ -965,12 +954,6 @@ def _build_single_portfolio_prompt(section, period_start):
         if watching_text:
             parts.append("")
             parts.append(watching_text)
-
-    maint_narrative = section.get("maintenance_narrative_source", "")
-    if maint_narrative:
-        parts.append("")
-        parts.append("=== Weekly Maintenance Notes Sent This Month ===")
-        parts.append(maint_narrative)
 
     parts.append("")
     parts.append(
@@ -1653,20 +1636,26 @@ def build_portfolio_section(
             "is_multi_unit": sibling_count > 1,
         })
 
-    # Collect that month's approved weekly maintenance notes (already sent)
+    # Collect weekly maintenance snapshots for work-order text index
     weekly_maint_notes = PortfolioMaintenanceNote.objects.filter(
         portfolio=portfolio,
         period_type="weekly",
-        period_start__gte=period_start,
+        period_end__gte=period_start,
         period_start__lte=period_end,
         status="approved",
-    ).exclude(notes_html="").order_by("period_start")
+    ).order_by("period_start")
 
-    maintenance_narrative_source = "\n\n".join(
-        f"Week of {note.period_start.strftime('%b %d')}: "
-        f"{_strip_notes_html(note.notes_html)}"
-        for note in weekly_maint_notes
-    )
+    maint_snapshots = [
+        {
+            "period_start": n.period_start.isoformat(),
+            "period_end": n.period_end.isoformat(),
+            "work_order_snapshot": n.work_order_snapshot or {},
+        }
+        for n in weekly_maint_notes
+        if n.work_order_snapshot
+    ]
+
+    text_index = build_maintenance_text_index(maint_snapshots)
 
     # Collect weekly leasing snapshots for structured feed events
     from leasing.models import PortfolioLeasingNote
@@ -1730,14 +1719,14 @@ def build_portfolio_section(
 
     events = []
     for f in mason_maintenance.get("completed", []):
-        events.append(from_mason_fact(f, "completed"))
-        rec = recommendation_event(f)
+        events.append(from_mason_fact(f, "completed", text_index=text_index))
+        rec = recommendation_event(f, text_index=text_index)
         if rec is not None:
             events.append(rec)
     for f in mason_maintenance.get("open", []):
-        events.append(from_mason_fact(f, "open"))
+        events.append(from_mason_fact(f, "open", text_index=text_index))
     for f in mason_maintenance.get("deferred", []):
-        events.append(from_mason_fact(f, "deferred"))
+        events.append(from_mason_fact(f, "deferred", text_index=text_index))
     for cat_key, procs in pipeline.get("processes_by_category", {}).items():
         for p in procs:
             events.append(from_process_fact(p, category=cat_key))
@@ -1764,7 +1753,7 @@ def build_portfolio_section(
         ),
         "mason_maintenance": mason_maintenance,
         "has_unattributed_costs": has_unattributed_costs,
-        "maintenance_narrative_source": maintenance_narrative_source,
+        "text_index": text_index,
         "pipeline": pipeline,
         "lease_facts": lease_facts,
         "mason_available": bool(mason_sweep),

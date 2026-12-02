@@ -71,18 +71,42 @@ def _mason_key(fact):
 
 
 # ---------------------------------------------------------------------------
+# Small pure helpers
+# ---------------------------------------------------------------------------
+
+def _shorten(text, limit=60):
+    """Cut text at the last space at or before *limit*, never mid-word."""
+    if len(text) <= limit:
+        return text
+    if text[limit] != " ":
+        space = text.rfind(" ", 0, limit)
+        if space > 0:
+            return text[:space]
+    return text[:limit]
+
+
+def _humanize_category(value):
+    """Turn a Mason vendorType into a human-readable category, or ''."""
+    if not isinstance(value, str) or not value:
+        return ""
+    if value.lower() in {"none", "other_specify", "other", "unknown"}:
+        return ""
+    return " ".join(value.replace("_", " ").split())
+
+
+# ---------------------------------------------------------------------------
 # Normalizers
 # ---------------------------------------------------------------------------
 
-def from_mason_fact(fact, bucket):
+def from_mason_fact(fact, bucket, text_index=None):
     """Normalize a Mason maintenance fact dict into a FeedEvent.
 
     bucket: "completed", "deferred", or "open".
     """
     address = fact.get("address", "")
     unit_number = fact.get("unit_number", "")
-    desc = fact.get("description", "")
     key = _mason_key(fact)
+    category = _humanize_category(fact.get("category"))
 
     if bucket == "completed":
         event_date = completed_event_date(fact)
@@ -90,7 +114,11 @@ def from_mason_fact(fact, bucket):
         note = fact.get("work_performed_note", "")
         cost = fact.get("cost")
 
-        parts = [desc]
+        mft = maintenance_fact_text(
+            fact.get("work_order_number"), event_date, category, text_index,
+            require_matching_date=True,
+        )
+        parts = [mft]
         if created_at:
             parts.append(f"reported {created_at}")
         if note:
@@ -112,9 +140,12 @@ def from_mason_fact(fact, bucket):
     elif bucket == "deferred":
         event_date = cancelled_event_date(fact)
         reason = fact.get("cancel_reason", "")
-        text = desc
+        mft = maintenance_fact_text(
+            fact.get("work_order_number"), event_date, category, text_index,
+        )
+        text = mft
         if reason:
-            text = f"{desc} — {reason}"
+            text = f"{mft} — {reason}"
 
         return FeedEvent(
             date=event_date,
@@ -132,14 +163,18 @@ def from_mason_fact(fact, bucket):
         status = fact.get("status", "open")
         sched = fact.get("scheduled_date")
         open_since = fact.get("open_since", "")
+        event_date = created_at or open_since or None
 
-        parts = [desc]
+        mft = maintenance_fact_text(
+            fact.get("work_order_number"), event_date, category, text_index,
+        )
+        parts = [mft]
         parts.append(f"status: {status}")
         if sched:
             parts.append(f"scheduled {sched}")
 
         return FeedEvent(
-            date=created_at or open_since or None,
+            date=event_date,
             address=address,
             unit_number=unit_number,
             kind="open",
@@ -150,7 +185,7 @@ def from_mason_fact(fact, bucket):
         )
 
 
-def recommendation_event(fact):
+def recommendation_event(fact, text_index=None):
     """Return a Watching-only FeedEvent for a tech recommendation, or None.
 
     Only produces an event for COMPLETED Mason facts whose
@@ -161,14 +196,18 @@ def recommendation_event(fact):
         return None
     address = fact.get("address", "")
     unit_number = fact.get("unit_number", "")
-    desc = fact.get("description", "")
     key = _mason_key(fact)
+    label = _shorten(maintenance_fact_text(
+        fact.get("work_order_number"), None,
+        _humanize_category(fact.get("category")), text_index,
+        title_only=True,
+    ), 60)
     return FeedEvent(
         date=None,
         address=address,
         unit_number=unit_number,
         kind="tech_recommendation",
-        fact_text=f'from {desc[:60]}: "{note}"',
+        fact_text=f'from {label}: "{note}"',
         state="standing",
         source="mason",
         key=f"{key}:rec",
@@ -572,11 +611,18 @@ def build_maintenance_text_index(weekly_snapshots):
     return index
 
 
-def maintenance_fact_text(work_order_number, event_date, category, text_index):
+def maintenance_fact_text(
+    work_order_number, event_date, category, text_index,
+    title_only=False, require_matching_date=False,
+):
     """Return a clean one-line description for a work order.
 
     Uses text_index (from build_maintenance_text_index) when available,
     otherwise falls back to category-based text.  Never raises.
+
+    title_only=True:  never append ai_summary.
+    require_matching_date=True:  include ai_summary only when the entry's
+        date_closed is non-empty AND equals event_date.
     """
     try:
         entry = None
@@ -585,15 +631,24 @@ def maintenance_fact_text(work_order_number, event_date, category, text_index):
 
         if isinstance(entry, dict) and entry.get("title"):
             title = entry["title"]
-            dc = entry.get("date_closed") or ""
-            ed = event_date or ""
-            summary = entry.get("ai_summary") or ""
-            if dc and ed and dc != ed:
+            if title_only:
                 text = title
-            elif summary:
-                text = f"{title}: {summary}"
             else:
-                text = title
+                dc = entry.get("date_closed") or ""
+                ed = event_date or ""
+                summary = entry.get("ai_summary") or ""
+                if require_matching_date:
+                    if dc and ed and dc == ed and summary:
+                        text = f"{title}: {summary}"
+                    else:
+                        text = title
+                else:
+                    if dc and ed and dc != ed:
+                        text = title
+                    elif summary:
+                        text = f"{title}: {summary}"
+                    else:
+                        text = title
         elif isinstance(category, str) and category:
             words = category.split()
             if len(words) == 1 and category[0].isupper() and category[1:].islower():
@@ -658,7 +713,7 @@ def build_feed(events, period_start, period_end):
                 desc, reason = ev.fact_text.split(" — ", 1)
             else:
                 desc = ev.fact_text
-            pointer_text = desc[:60]
+            pointer_text = _shorten(desc, 60)
             if reason:
                 pointer_text = f"{pointer_text} (deferred: {reason})"
 
@@ -699,7 +754,7 @@ def build_feed(events, period_start, period_end):
             if reported_date is not None and period_start <= reported_date <= period_end:
                 # Reported inside the month: dated line + short watching pointer
                 feed_by_key.setdefault(ev.key, ev)
-                short_desc = ev.fact_text.split(" | ")[0][:60]
+                short_desc = _shorten(ev.fact_text.split(" | ")[0], 60)
                 watching_by_key.setdefault(ev.key, FeedEvent(
                     date=None,
                     address=ev.address,
