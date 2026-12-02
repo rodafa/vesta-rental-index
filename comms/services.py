@@ -883,6 +883,14 @@ def _build_single_portfolio_prompt(section, period_start):
         "- NEVER expose numeric task counts or work-order counts.",
         "- Dollar figures may appear ONLY if they exactly match a figure in "
         "the Cost Facts or a rent amount shown in the Feed or Watching blocks. Never compute, total, or estimate.",
+        "- A 'since' date on a Watching line is the date that item was first "
+        "opened or reported, and nothing more. Never describe it as the start "
+        "of a balance, a debt, an occupancy, or any other state.",
+        "- Never state or imply an order between two events unless their dates "
+        "in the Feed show it. Do not write that one thing happened before, "
+        "after, or because of another unless the dates say so.",
+        "- State a fact completely or leave it out. If a Feed line gives both "
+        "an old and a new value, give both.",
         "- Do not combine separate facts into a claim the facts don't state "
         '(e.g. "three units turned over simultaneously").',
         "- No internal operations language: no \"recall\", no vendor QA detail "

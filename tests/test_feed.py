@@ -419,8 +419,8 @@ def test_mason_key_never_bare_description():
     assert "|" in key  # proves it is not bare description
 
 
-def test_deferred_in_month_has_feed_line_and_pointer_with_reason():
-    """Deferred WO inside the month → feed line + watching pointer with reason."""
+def test_deferred_in_month_has_feed_line_and_short_pointer():
+    """Deferred WO inside the month → feed line with reason + short watching pointer."""
     fact = _mason_deferred_fact(cancelled_date="2026-11-10")
     ev = from_mason_fact(fact, "deferred")
     assert ev.state == "deferred"
@@ -432,7 +432,9 @@ def test_deferred_in_month_has_feed_line_and_pointer_with_reason():
 
     assert len(watching) == 1
     assert watching[0].key == feed[0].key
-    assert "deferred: Owner declined" in watching[0].fact_text
+    # Watching pointer omits reason when Feed line already carries it
+    assert "(deferred:" not in watching[0].fact_text
+    assert "Owner declined" not in watching[0].fact_text
     assert watching[0].since == "2026-11-10"
 
 
@@ -1516,3 +1518,133 @@ def test_title_only_fallback_to_category():
     result = maintenance_fact_text("99999", "2026-11-01", "Plumbing", {},
                                    title_only=True)
     assert result == "plumbing work"
+
+
+# =====================================================================
+# 14. Stage 7 — accuracy rules and input cleanups
+# =====================================================================
+
+def test_deferred_long_cancel_reason_capped_at_100():
+    """Deferred fact with 300-char cancel reason: fact_text capped, full absent."""
+    long_reason = (
+        "Owner decided to postpone the project because the market conditions "
+        "are not favorable and the contractor availability is limited during "
+        "the winter months so we will revisit this in spring when weather "
+        "permits and costs may be lower and scheduling is easier for all "
+        "parties involved overall"
+    )
+    assert len(long_reason) > 200  # sanity
+    fact = _mason_deferred_fact(cancel_reason=long_reason, cancelled_date="2026-11-10")
+    ev = from_mason_fact(fact, "deferred")
+    # fact_text contains at most 100 chars of the reason
+    # Reason portion is after the " — "
+    assert " — " in ev.fact_text
+    _, reason_in_text = ev.fact_text.split(" — ", 1)
+    assert len(reason_in_text) <= 100
+    # Cap is a prefix of the original, cut exactly at a space
+    assert long_reason.startswith(reason_in_text)
+    assert len(reason_in_text) == len(long_reason) or long_reason[len(reason_in_text)] == " "
+    # Full reason string is absent
+    assert long_reason not in ev.fact_text
+
+
+def test_deferred_watching_line_reason_capped():
+    """Deferred Watching line reason is also capped at 100 (watching-only path)."""
+    long_reason = (
+        "Owner decided to postpone the project because the market conditions "
+        "are not favorable and the contractor availability is limited during "
+        "the winter months so we will revisit this in spring when weather "
+        "permits and costs may be lower and scheduling is easier for all "
+        "parties involved overall"
+    )
+    fact = _mason_deferred_fact(cancel_reason=long_reason, cancelled_date="2026-10-05")
+    ev = from_mason_fact(fact, "deferred")
+    feed, watching = build_feed([ev], PERIOD_START, PERIOD_END)
+    assert len(feed) == 0  # outside period — watching only
+    assert len(watching) == 1
+    pointer = watching[0].fact_text
+    # Extract reason from "(deferred: ...)" suffix
+    assert "(deferred: " in pointer
+    reason_start = pointer.index("(deferred: ") + len("(deferred: ")
+    reason_end = pointer.rindex(")")
+    reason_portion = pointer[reason_start:reason_end]
+    assert len(reason_portion) <= 100
+    # Full reason absent
+    assert long_reason not in pointer
+
+
+def test_deferred_cancelled_summary_suppressed():
+    """Deferred fact with text_index ai_summary 'This work order was cancelled.' — suppressed."""
+    text_index = {
+        "500": {
+            "title": "Replace bathroom exhaust fan",
+            "ai_summary": "This work order was cancelled.",
+            "vendor_name": "V",
+            "date_closed": "2026-11-10",
+        },
+    }
+    fact = _mason_deferred_fact(
+        work_order_number="500",
+        cancel_reason="Owner declined",
+        cancelled_date="2026-11-10",
+    )
+    ev = from_mason_fact(fact, "deferred", text_index=text_index)
+    assert "This work order was cancelled." not in ev.fact_text
+    assert "Replace bathroom exhaust fan" in ev.fact_text
+
+
+def test_completed_no_work_performed_in_fact_text():
+    """Completed fact with work_performed_note: 'work performed' absent from fact_text."""
+    fact = _mason_completed_fact(
+        work_performed_note="Replaced the cartridge and tested flow",
+        completed_date="2026-11-15",
+        sc_work_done_date="2026-11-15",
+    )
+    ev = from_mason_fact(fact, "completed")
+    assert "work performed" not in ev.fact_text
+    assert "Replaced the cartridge" not in ev.fact_text
+
+
+def test_recommendation_event_still_reads_work_performed_note():
+    """Completed fact with recommendation in work_performed_note: recommendation_event still works."""
+    fact = _mason_completed_fact(
+        work_performed_note="I recommend replacing the water heater — it is 15 years old",
+        completed_date="2026-11-15",
+        sc_work_done_date="2026-11-15",
+    )
+    rec = recommendation_event(fact)
+    assert rec is not None
+    assert rec.kind == "tech_recommendation"
+    assert "recommend replacing the water heater" in rec.fact_text
+
+
+def test_deferred_inside_period_watching_pointer_omits_reason():
+    """Deferred inside period: Feed line exists, Watching pointer has no reason."""
+    fact = _mason_deferred_fact(
+        cancel_reason="Owner declined the repair after reviewing the estimate",
+        cancelled_date="2026-11-10",
+    )
+    ev = from_mason_fact(fact, "deferred")
+    feed, watching = build_feed([ev], PERIOD_START, PERIOD_END)
+    assert len(feed) == 1
+    assert len(watching) == 1
+    # Feed line carries the full (capped) reason
+    assert "Owner declined" in feed[0].fact_text
+    # Watching pointer has NO reason — just the short title
+    assert "(deferred:" not in watching[0].fact_text
+    assert "Owner declined" not in watching[0].fact_text
+    assert watching[0].since == "2026-11-10"
+
+
+def test_deferred_outside_period_watching_pointer_keeps_reason():
+    """Deferred outside period: no Feed line, Watching pointer carries capped reason."""
+    fact = _mason_deferred_fact(
+        cancel_reason="Owner declined the repair after reviewing the estimate",
+        cancelled_date="2026-10-05",
+    )
+    ev = from_mason_fact(fact, "deferred")
+    feed, watching = build_feed([ev], PERIOD_START, PERIOD_END)
+    assert len(feed) == 0
+    assert len(watching) == 1
+    assert "(deferred: Owner declined" in watching[0].fact_text
+    assert watching[0].since == "2026-10-05"

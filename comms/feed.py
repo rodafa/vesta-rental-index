@@ -111,7 +111,6 @@ def from_mason_fact(fact, bucket, text_index=None):
     if bucket == "completed":
         event_date = completed_event_date(fact)
         created_at = fact.get("created_at")
-        note = fact.get("work_performed_note", "")
         cost = fact.get("cost")
 
         mft = maintenance_fact_text(
@@ -121,8 +120,6 @@ def from_mason_fact(fact, bucket, text_index=None):
         parts = [mft]
         if created_at:
             parts.append(f"reported {created_at}")
-        if note:
-            parts.append(f"work performed: {note}")
         if cost is not None:
             parts.append(f"cost: ${cost:,.2f}")
 
@@ -139,9 +136,10 @@ def from_mason_fact(fact, bucket, text_index=None):
 
     elif bucket == "deferred":
         event_date = cancelled_event_date(fact)
-        reason = fact.get("cancel_reason", "")
+        reason = _shorten(fact.get("cancel_reason", ""), 100)
         mft = maintenance_fact_text(
             fact.get("work_order_number"), event_date, category, text_index,
+            title_only=True,
         )
         text = mft
         if reason:
@@ -713,29 +711,30 @@ def build_feed(events, period_start, period_end):
                 desc, reason = ev.fact_text.split(" — ", 1)
             else:
                 desc = ev.fact_text
-            pointer_text = _shorten(desc, 60)
-            if reason:
-                pointer_text = f"{pointer_text} (deferred: {reason})"
+            short_desc = _shorten(desc, 60)
 
             if (
                 ev.date is not None
                 and period_start <= ev.date <= period_end
             ):
-                # Inside period: feed line + watching pointer
+                # Inside period: feed line + short watching pointer (no reason)
                 feed_by_key.setdefault(ev.key, ev)
                 watching_by_key.setdefault(ev.key, FeedEvent(
                     date=None,
                     address=ev.address,
                     unit_number=ev.unit_number,
                     kind=ev.kind,
-                    fact_text=pointer_text,
+                    fact_text=short_desc,
                     state="deferred",
                     source=ev.source,
                     key=ev.key,
                     since=ev.date,
                 ))
             else:
-                # Outside period or no date: watching only
+                # Outside period or no date: watching only, keep reason
+                pointer_text = short_desc
+                if reason:
+                    pointer_text = f"{short_desc} (deferred: {_shorten(reason, 100)})"
                 watching_by_key.setdefault(ev.key, FeedEvent(
                     date=None,
                     address=ev.address,
