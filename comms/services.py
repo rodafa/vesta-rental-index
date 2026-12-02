@@ -1011,7 +1011,7 @@ def _build_single_portfolio_prompt(section, period_start):
 # Dollar validation
 # ---------------------------------------------------------------------------
 
-_DOLLAR_RE = re.compile(r"\$[\d,]+(?:\.\d{2})?")
+_DOLLAR_RE = re.compile(r"\$\d+(?:,\d{3})*(?:\.\d{2})?")
 
 
 def _extract_leasing_dollar_amounts(feed_events, watching_events):
@@ -1024,7 +1024,7 @@ def _extract_leasing_dollar_amounts(feed_events, watching_events):
     amounts = set()
     for ev in list(feed_events) + list(watching_events):
         src = getattr(ev, "source", None) if not isinstance(ev, dict) else ev.get("source")
-        if src != "leasing":
+        if src not in ("leasing", "lease"):
             continue
         text = getattr(ev, "fact_text", "") if not isinstance(ev, dict) else ev.get("fact_text", "")
         for m in _DOLLAR_RE.findall(text):

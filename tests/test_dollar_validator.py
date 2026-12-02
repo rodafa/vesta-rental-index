@@ -1,7 +1,9 @@
 """Tests for _validate_dollar_amounts and _extract_leasing_dollar_amounts."""
 
+import re
+
 from comms.feed import FeedEvent
-from comms.services import _validate_dollar_amounts, _extract_leasing_dollar_amounts
+from comms.services import _validate_dollar_amounts, _extract_leasing_dollar_amounts, _DOLLAR_RE
 
 
 def test_validate_allows_leasing_rents():
@@ -88,3 +90,32 @@ def test_extract_ignores_dict_without_leasing_source():
     result = _extract_leasing_dollar_amounts([mason_dict, leasing_dict], [])
     assert "$2,100" in result
     assert "$400" not in result
+
+
+def test_regex_no_trailing_comma():
+    """Dollar amounts followed by a comma in prose extract without the comma."""
+    text = "from $2,599 to $2,499, then to $2,449, and most recently to $2,349"
+    found = _DOLLAR_RE.findall(text)
+    assert found == ["$2,599", "$2,499", "$2,449", "$2,349"]
+
+
+def test_regex_unformatted_amount():
+    """Unformatted amount like $1500 extracts as $1500, not $150."""
+    found = _DOLLAR_RE.findall("rent is $1500 per month")
+    assert found == ["$1500"]
+
+
+def test_extract_includes_lease_source():
+    """_extract_leasing_dollar_amounts includes source='lease' events."""
+    lease_event = FeedEvent(
+        date=None,
+        address="123 Main St",
+        unit_number="",
+        kind="notice_pending_move_out",
+        fact_text="notice pending move out | notice 2026-10-15 | expected move-out 2026-12-31 | rent $1,500.00",
+        state="standing",
+        source="lease",
+        key="lease:123 Main St::notice_pending_move_out",
+    )
+    result = _extract_leasing_dollar_amounts([], [lease_event])
+    assert "$1,500.00" in result
