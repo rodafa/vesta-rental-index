@@ -83,7 +83,9 @@ MULTI-UNIT PORTFOLIO:
 - Per-unit sections, headed by property address (add unit number when the \
 property has more than one unit). Order most-serious-first.
 - Quiet roll-up: "The portfolio's remaining N units had no leasing or \
-operational changes this month." Use "units" not "properties."
+operational changes this month." Use "units" not "properties." The quiet \
+roll-up appears EXACTLY ONCE, in the body after the per-unit sections, NEVER \
+in the intro.
 - Portfolio-level maintenance line
 
 Maintenance: each Feed line already carries the date, the location and what was \
@@ -881,6 +883,8 @@ def _build_single_portfolio_prompt(section, period_start):
         "- Write a self-contained update for THIS portfolio only.",
         '- Use first person plural ("We", "Our team").',
         "- NEVER expose numeric task counts or work-order counts.",
+        "- NEVER name any vendor, contractor, or company. Describe the work or "
+        "trade (e.g. \"chimney inspection\"), not who performed it.",
         "- Dollar figures may appear ONLY if they exactly match a figure in "
         "the Cost Facts or a rent amount shown in the Feed or Watching blocks. Never compute, total, or estimate.",
         "- A 'since' date on a Watching line is the date that item was first "
@@ -963,7 +967,7 @@ def _build_single_portfolio_prompt(section, period_start):
         "Write:\n"
         "1. A brief intro — lead with the most significant actual item, not a "
         "generic energy assessment. 2-3 sentences max, fewer if the month was "
-        "quiet.\n"
+        "quiet. The quiet roll-up must NEVER appear in the intro.\n"
         "2. A \"maintenance_summary\" — bullet list grouped by property "
         "address. Each bullet is ONE SENTENCE, MAX 20 WORDS. "
         "Every bullet NAMES the item using the title from its Feed line "
@@ -976,6 +980,10 @@ def _build_single_portfolio_prompt(section, period_start):
         "NEVER state how many items were completed, open, or in progress. "
         "NEVER write \"one item\", \"two work orders\", or any numeric count. "
         "If an item has no title worth naming, leave it out entirely. "
+        "If no maintenance item can be named for a property, omit that property "
+        "from maintenance_summary. If none can be named at all, omit the "
+        "maintenance_summary key entirely. NEVER assert that no maintenance items "
+        "were completed, opened, or occurred. "
         "No vendor findings, no history of prior visits, no QA detail. "
         "If unattributed maintenance costs are flagged, end with a bullet: "
         '"Additional maintenance expenses are detailed in your owner '
@@ -986,7 +994,11 @@ def _build_single_portfolio_prompt(section, period_start):
         "No explanation of vendor findings, no disputing a vendor's "
         "conclusion, no history of prior visits. Omit this "
         "key entirely if there are no watch items.\n"
-        "An item in maintenance_summary must NOT be repeated in watching.\n"
+        "An item in maintenance_summary must NOT be repeated in watching. "
+        "An item in process_summaries must NOT be repeated in watching, and vice versa.\n"
+        "NEVER add parenthetical labels like \"(listing)\", \"(collections)\", "
+        "\"(leasing)\", \"(vacancy)\", or \"(fireplace)\". If the Feed does not "
+        "supply a label, do not invent one.\n"
         "4. For each process identified by its [ID], a summary as short as the "
         "fact allows — a single clause if that's all it needs; never padded. "
         "Render the status_line faithfully. Weave surfaced_fragments "

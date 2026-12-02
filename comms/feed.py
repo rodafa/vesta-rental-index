@@ -569,6 +569,41 @@ def from_leasing_snapshots(weekly_snapshots, month_start, month_end):
 _TEXT_INDEX_FIELDS = ("title", "ai_summary", "vendor_name", "date_closed")
 
 
+_CORP_SUFFIX_RE = re.compile(
+    r",?\s*\b(?:Inc|Corp|Ltd|Co|LLC|L\.L\.C|LLP|LP)\.?\s*$",
+    re.IGNORECASE,
+)
+
+
+def _strip_corp_suffix(name):
+    """Remove a trailing corporate suffix for fuzzy matching."""
+    return _CORP_SUFFIX_RE.sub("", name).strip()
+
+
+def _redact_vendor(text, vendor_name, replacement="a technician"):
+    """Replace a vendor name in text, tolerating suffix variance."""
+    if not text or not vendor_name:
+        return text
+    bare = _strip_corp_suffix(vendor_name) or vendor_name
+    if len(bare) < 4:
+        return text
+    pattern = re.compile(
+        r"\b" + re.escape(bare)
+        + r"(?:,?\s*\b(?:Inc|Corp|Ltd|Co|LLC|L\.L\.C|LLP|LP)\b\.?)?",
+        re.IGNORECASE,
+    )
+    return pattern.sub(replacement, text)
+
+
+def _redact_vendor_from_title(title, vendor_name):
+    """Remove vendor name from title, re-capitalize, fall back to '' if empty."""
+    out = _redact_vendor(title, vendor_name, replacement="")
+    out = re.sub(r"\s{2,}", " ", out).strip(" ,:;—-")
+    if not out:
+        return ""
+    return out[:1].upper() + out[1:]
+
+
 def build_maintenance_text_index(weekly_snapshots):
     """Build a {work_order_number: {title, ai_summary, vendor_name, date_closed}} index.
 
@@ -627,14 +662,20 @@ def maintenance_fact_text(
         if isinstance(text_index, dict):
             entry = text_index.get(str(work_order_number))
 
+        title = ""
+        vendor_name = ""
         if isinstance(entry, dict) and entry.get("title"):
-            title = entry["title"]
+            vendor_name = entry.get("vendor_name") or ""
+            title = _redact_vendor_from_title(entry["title"], vendor_name)
+
+        if title:
             if title_only:
                 text = title
             else:
                 dc = entry.get("date_closed") or ""
                 ed = event_date or ""
                 summary = entry.get("ai_summary") or ""
+                summary = _redact_vendor(summary, vendor_name)
                 if require_matching_date:
                     if dc and ed and dc == ed and summary:
                         text = f"{title}: {summary}"

@@ -23,6 +23,9 @@ from comms.feed import (
     _resolve_display_date,
     _split_leasing_address,
     recommendation_event,
+    _redact_vendor,
+    _strip_corp_suffix,
+    _redact_vendor_from_title,
 )
 
 
@@ -1255,7 +1258,7 @@ def test_fact_text_title_and_summary():
         },
     }
     result = maintenance_fact_text("100942", "2026-10-26", "Maintenance", idx)
-    assert result == "Patch ceiling hole: Ezequiel patched the ceiling hole on October 26th."
+    assert result == "Patch ceiling hole: a technician patched the ceiling hole on October 26th."
 
 
 def test_fact_text_title_only_on_date_disagreement():
@@ -1296,7 +1299,7 @@ def test_fact_text_dates_agree_uses_summary():
     }
     result = maintenance_fact_text("100906", "2026-10-29", "Maintenance", idx)
     assert "Propane tank fill-up" in result
-    assert "2020 Rentals completed" in result
+    assert "a technician completed" in result
 
 
 def test_fact_text_missing_event_date_uses_summary():
@@ -1310,7 +1313,7 @@ def test_fact_text_missing_event_date_uses_summary():
     }
     result = maintenance_fact_text("100906", None, "Maintenance", idx)
     assert "Propane tank fill-up" in result
-    assert "2020 Rentals completed" in result
+    assert "a technician completed" in result
 
 
 def test_fact_text_fallback_with_category():
@@ -1388,7 +1391,7 @@ def test_mason_fact_with_text_index():
     }
     ev = from_mason_fact(fact, "completed", text_index=text_index)
     assert "Driveway gravel regrade and drainage" in ev.fact_text
-    assert "KW EarthWorx redistributed displaced gravel" in ev.fact_text
+    assert "a technician redistributed displaced gravel" in ev.fact_text
     assert "cost: $2,257.50" in ev.fact_text
 
 
@@ -1494,7 +1497,7 @@ def test_require_matching_date_with_matching_dates():
     result = maintenance_fact_text("300", "2026-11-15", "Maintenance", idx,
                                    require_matching_date=True)
     assert "Driveway gravel regrade" in result
-    assert "KW EarthWorx redistributed" in result
+    assert "a technician redistributed" in result
 
 
 def test_title_only_never_includes_summary():
@@ -1648,3 +1651,68 @@ def test_deferred_outside_period_watching_pointer_keeps_reason():
     assert len(watching) == 1
     assert "(deferred: Owner declined" in watching[0].fact_text
     assert watching[0].since == "2026-10-05"
+
+
+# =====================================================================
+# 15. Vendor redaction
+# =====================================================================
+
+def test_redact_vendor_name_with_suffix_same_in_summary():
+    """(a) vendor_name with suffix, same string in summary."""
+    text = "Environmental Chimney Service, Inc. inspected the fireplace."
+    result = _redact_vendor(text, "Environmental Chimney Service, Inc.")
+    assert result == "a technician inspected the fireplace."
+
+
+def test_redact_vendor_name_without_suffix_summary_has_inc():
+    """(b) vendor_name WITHOUT suffix, summary HAS ', Inc.' — no leftover."""
+    text = "Environmental Chimney Service, Inc. inspected the fireplace."
+    result = _redact_vendor(text, "Environmental Chimney Service")
+    assert "Inc" not in result
+    assert ", a technician" not in result  # no leading comma
+    assert result == "a technician inspected the fireplace."
+
+
+def test_redact_vendor_name_with_suffix_summary_without():
+    """(c) vendor_name WITH suffix, summary without it."""
+    text = "Environmental Chimney Service inspected the fireplace."
+    result = _redact_vendor(text, "Environmental Chimney Service, Inc.")
+    assert result == "a technician inspected the fireplace."
+
+
+def test_redact_vendor_short_name_unchanged():
+    """(d) 3-character vendor_name: text unchanged."""
+    text = "Bob fixed the kitchen sink faucet."
+    result = _redact_vendor(text, "Bob")
+    assert result == text
+
+
+def test_redact_vendor_applies_to_title_including_title_only():
+    """(e) Redaction removes vendor from title, including when title_only=True."""
+    idx = {
+        "600": {
+            "title": "KW EarthWorx driveway grading",
+            "ai_summary": "KW EarthWorx redistributed displaced gravel.",
+            "vendor_name": "KW EarthWorx",
+            "date_closed": "2026-11-15",
+        },
+    }
+    result = maintenance_fact_text("600", "2026-11-15", "Maintenance", idx,
+                                   title_only=True)
+    assert "KW EarthWorx" not in result
+    assert result == "Driveway grading"
+
+
+def test_redact_vendor_title_only_vendor_name_falls_back_to_category():
+    """Title that is nothing but the vendor name falls through to category."""
+    idx = {
+        "700": {
+            "title": "KW EarthWorx",
+            "ai_summary": "KW EarthWorx completed grading.",
+            "vendor_name": "KW EarthWorx",
+            "date_closed": "2026-11-15",
+        },
+    }
+    result = maintenance_fact_text("700", "2026-11-15", "Maintenance", idx)
+    assert "KW EarthWorx" not in result
+    assert result == "maintenance work"
