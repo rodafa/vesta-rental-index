@@ -94,14 +94,10 @@ Do not re-list every item; synthesize into a concise monthly summary. Follow \
 all existing rules: no dollar figures, no work-order counts in prose, no \
 invented details, same voice and sentence-length discipline.
 
-Weekly leasing notes: when provided under "Weekly Leasing Notes Sent This \
-Month", draw specific details (showings, applications, pricing changes, lease \
-signings) to make the leasing portion concrete instead of generic. These notes \
-are already-approved content the owner has seen — treat them as factual source. \
-Do not re-list every unit's weekly note verbatim; synthesize into a concise \
-monthly summary. Follow all existing rules: no dollar figures unless already \
-stated in the source text as a fact being reported, no invented details, same \
-voice and sentence-length discipline.
+Leasing: a price_change line in the Feed states the old and new rent; mention \
+it once, as a fact. A listing_status line in Watching gives the current asking \
+rent, days on market and activity since listing; summarize it in one short \
+sentence. Use rent figures exactly as shown; never compute or round.
 
 Input fields per process:
 - status_line: the plain-English stage framing — this is your outcome source. \
@@ -903,7 +899,7 @@ def _build_single_portfolio_prompt(section, period_start):
         '- Use first person plural ("We", "Our team").',
         "- NEVER expose numeric task counts or work-order counts.",
         "- Dollar figures may appear ONLY if they exactly match a figure in "
-        "the Cost Facts or a rent amount shown in the Watching block. Never compute, total, or estimate.",
+        "the Cost Facts or a rent amount shown in the Feed or Watching blocks. Never compute, total, or estimate.",
         "- Do not combine separate facts into a claim the facts don't state "
         '(e.g. "three units turned over simultaneously").',
         "- No internal operations language: no \"recall\", no vendor QA detail "
@@ -976,12 +972,6 @@ def _build_single_portfolio_prompt(section, period_start):
         parts.append("=== Weekly Maintenance Notes Sent This Month ===")
         parts.append(maint_narrative)
 
-    leasing_narrative = section.get("leasing_narrative_source", "")
-    if leasing_narrative:
-        parts.append("")
-        parts.append("=== Weekly Leasing Notes Sent This Month ===")
-        parts.append(leasing_narrative)
-
     parts.append("")
     parts.append(
         "FORMAT:\n\n"
@@ -1030,11 +1020,31 @@ def _build_single_portfolio_prompt(section, period_start):
 _DOLLAR_RE = re.compile(r"\$[\d,]+(?:\.\d{2})?")
 
 
-def _validate_dollar_amounts(ai_result, cost_facts):
+def _extract_leasing_dollar_amounts(feed_events, watching_events):
+    """Extract dollar amounts from leasing feed/watching events.
+
+    Returns a set of dollar strings (e.g. {"$1,795", "$1,795.00"}) matching
+    the same format _DOLLAR_RE finds, so the validator can allow them.
+    Handles both FeedEvent dataclass instances and plain dicts.
+    """
+    amounts = set()
+    for ev in list(feed_events) + list(watching_events):
+        src = getattr(ev, "source", None) if not isinstance(ev, dict) else ev.get("source")
+        if src != "leasing":
+            continue
+        text = getattr(ev, "fact_text", "") if not isinstance(ev, dict) else ev.get("fact_text", "")
+        for m in _DOLLAR_RE.findall(text):
+            amounts.add(m)
+            if "." not in m:
+                amounts.add(m + ".00")
+    return amounts
+
+
+def _validate_dollar_amounts(ai_result, cost_facts, leasing_amounts=None):
     """
     Extract every $X.XX from AI output and verify each matches a cost
-    passed in Cost Facts. Returns list of mismatched dollar strings
-    (empty = clean).
+    passed in Cost Facts or a leasing rent amount. Returns list of mismatched
+    dollar strings (empty = clean).
     """
     allowed = set()
     for amount in cost_facts.values():
@@ -1043,6 +1053,9 @@ def _validate_dollar_amounts(ai_result, cost_facts):
         # Without cents when .00
         if amount == int(amount):
             allowed.add(f"${int(amount):,}")
+
+    if leasing_amounts:
+        allowed.update(leasing_amounts)
 
     all_text = " ".join(filter(None, [
         ai_result.get("intro", ""),
@@ -1655,22 +1668,26 @@ def build_portfolio_section(
         for note in weekly_maint_notes
     )
 
-    # Collect that month's approved weekly leasing notes (already sent to owners)
+    # Collect weekly leasing snapshots for structured feed events
     from leasing.models import PortfolioLeasingNote
 
     weekly_leasing_notes = PortfolioLeasingNote.objects.filter(
         portfolio=portfolio,
         period_type="weekly",
-        period_start__gte=period_start,
+        period_end__gte=period_start,
         period_start__lte=period_end,
         status="approved",
-    ).exclude(notes_html="").order_by("period_start")
+    ).order_by("period_start")
 
-    leasing_narrative_source = "\n\n".join(
-        f"Week of {note.period_start.strftime('%b %d')}: "
-        f"{_strip_notes_html(note.notes_html)}"
-        for note in weekly_leasing_notes
-    )
+    weekly_snapshots = [
+        {
+            "period_start": n.period_start.isoformat(),
+            "period_end": n.period_end.isoformat(),
+            "unit_contexts": (n.unit_snapshot or {}).get("unit_contexts") or [],
+        }
+        for n in weekly_leasing_notes
+        if isinstance(n.unit_snapshot, dict)
+    ]
 
     # Mason maintenance detail (per-WO facts, costs, watch list)
     mason_maintenance = (
@@ -1708,7 +1725,7 @@ def build_portfolio_section(
     # Build chronological feed events from all fact sources
     from comms.feed import (
         from_mason_fact, recommendation_event, from_process_fact,
-        from_lease_fact, build_feed,
+        from_lease_fact, from_leasing_snapshots, build_feed,
     )
 
     events = []
@@ -1729,6 +1746,11 @@ def build_portfolio_section(
     for s in lease_facts.get("standing_situations", []):
         events.append(from_lease_fact(s, "standing"))
 
+    leasing_events = from_leasing_snapshots(
+        weekly_snapshots, period_start.isoformat(), period_end.isoformat(),
+    )
+    events.extend(leasing_events)
+
     feed_events, watching_events = build_feed(
         events, period_start.isoformat(), period_end.isoformat(),
     )
@@ -1743,7 +1765,6 @@ def build_portfolio_section(
         "mason_maintenance": mason_maintenance,
         "has_unattributed_costs": has_unattributed_costs,
         "maintenance_narrative_source": maintenance_narrative_source,
-        "leasing_narrative_source": leasing_narrative_source,
         "pipeline": pipeline,
         "lease_facts": lease_facts,
         "mason_available": bool(mason_sweep),
@@ -2440,7 +2461,8 @@ def generate_portfolio_notes(
 
             # Dollar validation
             cost_facts = section.get("mason_maintenance", {}).get("cost_facts", {})
-            dollar_mismatches = _validate_dollar_amounts(ai_result, cost_facts)
+            leasing_amounts = _extract_leasing_dollar_amounts(section.get("feed_events", []), section.get("watching_events", []))
+            dollar_mismatches = _validate_dollar_amounts(ai_result, cost_facts, leasing_amounts)
             if dollar_mismatches:
                 validation_flags["dollar_mismatches"] = dollar_mismatches
                 logger.warning(
