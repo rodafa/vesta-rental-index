@@ -4,6 +4,8 @@ Chronological feed builder for the monthly owner note.
 Pure module — no Django imports, no DB access.
 Imports only the standard library and maintenance.work_order_dates.
 """
+import datetime
+import math
 import re
 from dataclasses import dataclass
 
@@ -38,7 +40,7 @@ class FeedEvent:
     kind: str
     fact_text: str
     state: str                # "done" | "open" | "standing" | "deferred"
-    source: str               # "mason" | "leadsimple" | "lease"
+    source: str               # "mason" | "leadsimple" | "lease" | "leasing"
     key: str                  # dedup key
     since: str | None = None  # "YYYY-MM-DD" for watching pointers
 
@@ -276,6 +278,251 @@ def from_lease_fact(fact, group):
             source="lease",
             key=f"lease:{address}:{unit_number}:{kind}",
         )
+
+
+# ---------------------------------------------------------------------------
+# Leasing snapshot helpers (pure — no Django imports)
+# ---------------------------------------------------------------------------
+
+_MONTH_ABBREV = {
+    "jan": 1, "feb": 2, "mar": 3, "apr": 4, "may": 5, "jun": 6,
+    "jul": 7, "aug": 8, "sep": 9, "oct": 10, "nov": 11, "dec": 12,
+}
+
+
+def _resolve_display_date(display_str, period_start, period_end, past_only=False):
+    """Resolve 'Nov 18' or 'Dec 4 at 2:00pm' to 'YYYY-MM-DD' using period context.
+
+    When *past_only* is True the candidate must be <= period_end; if it falls
+    after period_end the year is decremented unconditionally.  Use this for
+    dates that are always in the past (e.g. since_listed_date_display).
+
+    Returns None for any unparseable input.
+    """
+    if not display_str or not isinstance(display_str, str):
+        return None
+    # Strip " at ..." suffix (e.g. "Dec 4 at 2:00pm" -> "Dec 4")
+    text = display_str.split(" at ")[0].strip()
+    parts = text.split()
+    if len(parts) != 2:
+        return None
+    month_str, day_str = parts
+    month = _MONTH_ABBREV.get(month_str.lower())
+    if month is None:
+        return None
+    try:
+        day = int(day_str)
+    except (ValueError, TypeError):
+        return None
+
+    try:
+        pe_date = datetime.date.fromisoformat(period_end)
+        ps_date = datetime.date.fromisoformat(period_start)
+    except (ValueError, TypeError):
+        return None
+
+    year = pe_date.year
+    try:
+        candidate = datetime.date(year, month, day)
+    except ValueError:
+        return None
+
+    if past_only:
+        if candidate > pe_date:
+            year -= 1
+    else:
+        if (candidate - pe_date).days > 45:
+            year -= 1
+        elif (ps_date - candidate).days > 45:
+            year += 1
+
+    if year != pe_date.year:
+        try:
+            candidate = datetime.date(year, month, day)
+        except ValueError:
+            return None
+
+    return candidate.isoformat()
+
+
+def _format_rent(value):
+    """Format '1850.00' -> '$1,850'; '1795.50' -> '$1,795.50'. None on failure."""
+    if value is None:
+        return None
+    try:
+        amount = float(str(value).strip())
+        if math.isnan(amount) or math.isinf(amount):
+            return None
+        if amount == int(amount):
+            return f"${int(amount):,}"
+        return f"${amount:,.2f}"
+    except (ValueError, TypeError, OverflowError):
+        return None
+
+
+def _split_leasing_address(address):
+    """Split 'Street - Unit X' on the first ' - ' only.
+
+    Returns (address, unit_number). If no separator, unit_number is ''.
+    """
+    if not address or not isinstance(address, str):
+        return ("", "")
+    if " - " in address:
+        left, right = address.split(" - ", 1)
+        return (left, right)
+    return (address, "")
+
+
+def from_leasing_snapshots(weekly_snapshots, month_start, month_end):
+    """Convert weekly leasing note snapshots into FeedEvents.
+
+    Pure function — no Django imports.
+
+    Args:
+        weekly_snapshots: list of dicts, each with:
+            "period_start": "YYYY-MM-DD"
+            "period_end":   "YYYY-MM-DD"
+            "unit_contexts": list of unit_context dicts
+        month_start: "YYYY-MM-DD"
+        month_end:   "YYYY-MM-DD"
+
+    Returns:
+        list of FeedEvent, sorted by (date or "", key).
+    """
+    if not weekly_snapshots:
+        return []
+
+    # Group (period_start, period_end, unit_ctx) by unit_id
+    by_unit = {}  # unit_id -> [(period_start, period_end, ctx), ...]
+    for snap in weekly_snapshots:
+        ps = snap.get("period_start", "")
+        pe = snap.get("period_end", "")
+        for ctx in snap.get("unit_contexts") or []:
+            if not isinstance(ctx, dict):
+                continue
+            uid = ctx.get("unit_id")
+            if uid is None:
+                continue
+            by_unit.setdefault(uid, []).append((ps, pe, ctx))
+
+    events = []
+    seen_keys = set()
+
+    for uid, entries in by_unit.items():
+        entries.sort(key=lambda x: x[0])  # sort by period_start ascending
+        latest_ps, latest_pe, latest_ctx = entries[-1]
+
+        # Address from latest snapshot (stable across weeks for same unit)
+        raw_addr = latest_ctx.get("address", "") or ""
+        address, unit_number = _split_leasing_address(raw_addr)
+
+        # (a) Price changes from ALL snapshots ──────────────────────────
+        for ps, pe, ctx in entries:
+            for pc in ctx.get("price_changes") or []:
+                if not isinstance(pc, dict):
+                    continue
+                date_display = pc.get("date_display")
+                resolved = _resolve_display_date(date_display, ps, pe)
+                if resolved is None:
+                    continue
+                old_rent = _format_rent(pc.get("old_rent"))
+                new_rent = _format_rent(pc.get("new_rent"))
+                if not old_rent or not new_rent:
+                    continue
+
+                key = f"leasing:{uid}:price_change:{resolved}"
+                if key in seen_keys:
+                    continue
+                seen_keys.add(key)
+
+                events.append(FeedEvent(
+                    date=resolved,
+                    address=address,
+                    unit_number=unit_number,
+                    kind="price_change",
+                    fact_text=f"rent adjusted from {old_rent} to {new_rent}",
+                    state="done",
+                    source="leasing",
+                    key=key,
+                ))
+
+        # (b) Standing status from LATEST snapshot only ─────────────────
+        status = latest_ctx.get("rentengine_status")
+        if status != "Available":
+            continue
+
+        advertised = _format_rent(latest_ctx.get("advertised_rent"))
+        dom = latest_ctx.get("days_on_market")
+        since_listed = latest_ctx.get("since_listed") or {}
+        upcoming = latest_ctx.get("upcoming_tours") or []
+        since_display = latest_ctx.get("since_listed_date_display")
+
+        # Basic clauses (comma-joined)
+        basic = []
+        if advertised:
+            basic.append(f"asking {advertised}")
+        if dom is not None:
+            if dom == 1:
+                basic.append("1 day on market")
+            else:
+                basic.append(f"{dom} days on market")
+
+        # Extended clauses (semicolon-joined)
+        extended = []
+
+        # Since-listing counts
+        if since_listed and isinstance(since_listed, dict):
+            sl_parts = []
+            leads = since_listed.get("leads")
+            if leads is not None:
+                sl_parts.append(f"{leads} {'lead' if leads == 1 else 'leads'}")
+            showings = since_listed.get("showings_completed")
+            if showings is not None:
+                sl_parts.append(
+                    f"{showings} {'showing' if showings == 1 else 'showings'} completed"
+                )
+            apps = since_listed.get("applications_received")
+            if apps is not None:
+                sl_parts.append(
+                    f"{apps} {'application' if apps == 1 else 'applications'}"
+                )
+            if sl_parts:
+                extended.append("since listing: " + ", ".join(sl_parts))
+
+        # Upcoming tours — only those dated AFTER month_end
+        for tour in upcoming:
+            if not isinstance(tour, str) or not tour.strip():
+                continue
+            tour_date = _resolve_display_date(tour, latest_ps, latest_pe)
+            if tour_date is None or tour_date <= month_end:
+                continue
+            extended.append(f"tour {tour}")
+
+        all_parts = []
+        if basic:
+            all_parts.append(", ".join(basic))
+        all_parts.extend(extended)
+
+        fact_text = "; ".join(all_parts) if all_parts else "listed"
+
+        since_resolved = _resolve_display_date(
+            since_display, latest_ps, latest_pe, past_only=True,
+        )
+
+        events.append(FeedEvent(
+            date=None,
+            address=address,
+            unit_number=unit_number,
+            kind="listing_status",
+            fact_text=fact_text,
+            state="standing",
+            source="leasing",
+            key=f"leasing:{uid}:status",
+            since=since_resolved,
+        ))
+
+    events.sort(key=lambda e: (e.date or "", e.key))
+    return events
 
 
 # ---------------------------------------------------------------------------

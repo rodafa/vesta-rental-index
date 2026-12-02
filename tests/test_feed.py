@@ -9,11 +9,15 @@ from comms.feed import (
     from_mason_fact,
     from_process_fact,
     from_lease_fact,
+    from_leasing_snapshots,
     build_feed,
     render_feed_block,
     render_watching_block,
     _contains_recommendation,
+    _format_rent,
     _mason_key,
+    _resolve_display_date,
+    _split_leasing_address,
     recommendation_event,
 )
 
@@ -553,3 +557,550 @@ def test_render_watching_line_is_single_line_for_multiline_text():
     assert "\n" not in event_lines[0]
     assert "Leaking pipe" in event_lines[0]
     assert "mason: y" in event_lines[0]
+
+
+# =====================================================================
+# 10. Leasing snapshots — date resolution
+# =====================================================================
+
+def test_resolve_date_same_month():
+    assert _resolve_display_date("Nov 18", "2026-11-17", "2026-11-23") == "2026-11-18"
+
+
+def test_resolve_date_next_month():
+    assert _resolve_display_date("Dec 4", "2026-11-24", "2026-11-30") == "2026-12-04"
+
+
+def test_resolve_date_jan_in_dec_note():
+    assert _resolve_display_date("Jan 5", "2026-12-28", "2027-01-03") == "2027-01-05"
+
+
+def test_resolve_date_dec_in_jan_note():
+    assert _resolve_display_date("Dec 28", "2027-01-05", "2027-01-11") == "2026-12-28"
+
+
+def test_resolve_date_time_suffix():
+    assert _resolve_display_date("Dec 4 at 2:00pm", "2026-11-24", "2026-11-30") == "2026-12-04"
+
+
+def test_resolve_date_invalid():
+    assert _resolve_display_date(None, "2026-11-01", "2026-11-30") is None
+    assert _resolve_display_date("", "2026-11-01", "2026-11-30") is None
+    assert _resolve_display_date("Foo 3", "2026-11-01", "2026-11-30") is None
+    assert _resolve_display_date("Feb 30", "2026-02-01", "2026-02-28") is None
+
+
+def test_resolve_date_past_only_old_listing():
+    """past_only=True: Sep 20 within a Nov note stays 2026."""
+    assert _resolve_display_date(
+        "Sep 20", "2026-11-24", "2026-11-30", past_only=True,
+    ) == "2026-09-20"
+
+
+def test_resolve_date_past_only_across_year():
+    """past_only=True: Dec 20 in a Jan 2027 note -> 2026-12-20."""
+    assert _resolve_display_date(
+        "Dec 20", "2027-01-05", "2027-01-11", past_only=True,
+    ) == "2026-12-20"
+
+
+def test_resolve_date_past_only_same_month():
+    """past_only=True: Nov 18 within a Nov note stays 2026."""
+    assert _resolve_display_date(
+        "Nov 18", "2026-11-24", "2026-11-30", past_only=True,
+    ) == "2026-11-18"
+
+
+# =====================================================================
+# 11. Leasing snapshots — price changes
+# =====================================================================
+
+def test_price_change_event():
+    snaps = [{
+        "period_start": "2026-11-17", "period_end": "2026-11-23",
+        "unit_contexts": [{
+            "unit_id": 145,
+            "address": "90 Moody Avenue - Unit #2",
+            "advertised_rent": "1795.00",
+            "days_on_market": 4,
+            "rentengine_status": "Available",
+            "price_changes": [
+                {"old_rent": "1850.00", "new_rent": "1795.00", "date_display": "Nov 18"},
+            ],
+            "since_listed": {},
+            "since_listed_date_display": None,
+            "upcoming_tours": [],
+        }],
+    }]
+    events = from_leasing_snapshots(snaps, "2026-11-01", "2026-11-30")
+    price = [e for e in events if e.kind == "price_change"]
+    assert len(price) == 1
+    ev = price[0]
+    assert ev.date == "2026-11-18"
+    assert ev.fact_text == "rent adjusted from $1,850 to $1,795"
+    assert ev.state == "done"
+    assert ev.source == "leasing"
+    assert ev.key == "leasing:145:price_change:2026-11-18"
+    assert ev.address == "90 Moody Avenue"
+    assert ev.unit_number == "Unit #2"
+
+
+def test_price_change_deduped_across_weeks():
+    """Note A has the change, Note B has []: exactly one event."""
+    ctx_base = {
+        "unit_id": 145, "address": "90 Moody Avenue - Unit #2",
+        "advertised_rent": "1795.00", "days_on_market": 4,
+        "rentengine_status": "Available", "since_listed": {},
+        "since_listed_date_display": None, "upcoming_tours": [],
+    }
+    snap_a = {
+        "period_start": "2026-11-17", "period_end": "2026-11-23",
+        "unit_contexts": [{
+            **ctx_base,
+            "price_changes": [
+                {"old_rent": "1850.00", "new_rent": "1795.00", "date_display": "Nov 18"},
+            ],
+        }],
+    }
+    snap_b = {
+        "period_start": "2026-11-24", "period_end": "2026-11-30",
+        "unit_contexts": [{
+            **ctx_base, "days_on_market": 11,
+            "price_changes": [],
+            "since_listed": {"leads": 1, "showings_completed": 0, "applications_received": 0},
+            "since_listed_date_display": "Nov 18",
+        }],
+    }
+    events = from_leasing_snapshots([snap_a, snap_b], "2026-11-01", "2026-11-30")
+    assert len([e for e in events if e.kind == "price_change"]) == 1
+
+
+def test_two_price_changes_two_events():
+    snaps = [{
+        "period_start": "2026-11-17", "period_end": "2026-11-23",
+        "unit_contexts": [{
+            "unit_id": 145, "address": "90 Moody Avenue - Unit #2",
+            "advertised_rent": "1795.00", "days_on_market": 4,
+            "rentengine_status": "Available",
+            "price_changes": [
+                {"old_rent": "1900.00", "new_rent": "1850.00", "date_display": "Nov 15"},
+                {"old_rent": "1850.00", "new_rent": "1795.00", "date_display": "Nov 18"},
+            ],
+            "since_listed": {}, "since_listed_date_display": None,
+            "upcoming_tours": [],
+        }],
+    }]
+    events = from_leasing_snapshots(snaps, "2026-11-01", "2026-11-30")
+    price = [e for e in events if e.kind == "price_change"]
+    assert len(price) == 2
+    assert price[0].date == "2026-11-15"
+    assert price[1].date == "2026-11-18"
+
+
+# =====================================================================
+# 12. Leasing snapshots — standing status events
+# =====================================================================
+
+def test_status_uses_latest_snapshot():
+    snap_a = {
+        "period_start": "2026-11-10", "period_end": "2026-11-16",
+        "unit_contexts": [{
+            "unit_id": 121, "address": "34 Huffman Road - Unit A",
+            "advertised_rent": "1550.00", "days_on_market": 10,
+            "rentengine_status": "Available", "price_changes": [],
+            "since_listed": {"leads": 5, "showings_completed": 1, "applications_received": 0},
+            "since_listed_date_display": "Nov 5", "upcoming_tours": [],
+        }],
+    }
+    snap_b = {
+        "period_start": "2026-11-24", "period_end": "2026-11-30",
+        "unit_contexts": [{
+            "unit_id": 121, "address": "34 Huffman Road - Unit A",
+            "advertised_rent": "1550.00", "days_on_market": 24,
+            "rentengine_status": "Available", "price_changes": [],
+            "since_listed": {"leads": 6, "showings_completed": 1, "applications_received": 0},
+            "since_listed_date_display": "Nov 5",
+            "upcoming_tours": ["Dec 4 at 2:00pm"],
+        }],
+    }
+    events = from_leasing_snapshots([snap_a, snap_b], "2026-11-01", "2026-11-30")
+    status = [e for e in events if e.kind == "listing_status"]
+    assert len(status) == 1
+    assert "24 days on market" in status[0].fact_text
+    assert "10 days on market" not in status[0].fact_text
+
+
+def test_status_since_listing_counts():
+    """Pluralization: 6 leads, 1 lead, 1 application, 2 applications."""
+    def _make(leads, showings, apps):
+        snap = {
+            "period_start": "2026-11-24", "period_end": "2026-11-30",
+            "unit_contexts": [{
+                "unit_id": 121, "address": "34 Huffman Road - Unit A",
+                "advertised_rent": "1550.00", "days_on_market": 24,
+                "rentengine_status": "Available", "price_changes": [],
+                "since_listed": {
+                    "leads": leads, "showings_completed": showings,
+                    "applications_received": apps,
+                },
+                "since_listed_date_display": "Nov 5", "upcoming_tours": [],
+            }],
+        }
+        events = from_leasing_snapshots([snap], "2026-11-01", "2026-11-30")
+        return [e for e in events if e.kind == "listing_status"][0].fact_text
+
+    text = _make(6, 1, 1)
+    assert "6 leads" in text
+    assert "1 showing completed" in text
+    assert "1 application" in text
+
+    text = _make(1, 0, 2)
+    assert "1 lead" in text
+    assert "1 leads" not in text
+    assert "0 showings completed" in text
+    assert "2 applications" in text
+
+
+def test_status_omits_since_listing_when_empty():
+    snap = {
+        "period_start": "2026-11-03", "period_end": "2026-11-09",
+        "unit_contexts": [{
+            "unit_id": 121, "address": "34 Huffman Road - Unit A",
+            "advertised_rent": "1550.00", "days_on_market": 3,
+            "rentengine_status": "Available", "price_changes": [],
+            "since_listed": {}, "since_listed_date_display": None,
+            "upcoming_tours": [],
+        }],
+    }
+    events = from_leasing_snapshots([snap], "2026-11-01", "2026-11-30")
+    status = [e for e in events if e.kind == "listing_status"][0]
+    assert "since listing" not in status.fact_text
+
+
+def test_status_includes_upcoming_tour():
+    snap = {
+        "period_start": "2026-11-24", "period_end": "2026-11-30",
+        "unit_contexts": [{
+            "unit_id": 121, "address": "34 Huffman Road - Unit A",
+            "advertised_rent": "1550.00", "days_on_market": 24,
+            "rentengine_status": "Available", "price_changes": [],
+            "since_listed": {"leads": 6, "showings_completed": 1, "applications_received": 0},
+            "since_listed_date_display": "Nov 5",
+            "upcoming_tours": ["Dec 4 at 2:00pm"],
+        }],
+    }
+    events = from_leasing_snapshots([snap], "2026-11-01", "2026-11-30")
+    status = [e for e in events if e.kind == "listing_status"][0]
+    assert "tour Dec 4 at 2:00pm" in status.fact_text
+
+
+def test_status_no_tour_when_empty():
+    snap = {
+        "period_start": "2026-11-24", "period_end": "2026-11-30",
+        "unit_contexts": [{
+            "unit_id": 121, "address": "34 Huffman Road - Unit A",
+            "advertised_rent": "1550.00", "days_on_market": 24,
+            "rentengine_status": "Available", "price_changes": [],
+            "since_listed": {"leads": 6, "showings_completed": 1, "applications_received": 0},
+            "since_listed_date_display": "Nov 5", "upcoming_tours": [],
+        }],
+    }
+    events = from_leasing_snapshots([snap], "2026-11-01", "2026-11-30")
+    status = [e for e in events if e.kind == "listing_status"][0]
+    assert "tour" not in status.fact_text
+
+
+def test_status_only_one_per_unit():
+    snaps = [
+        {
+            "period_start": "2026-11-10", "period_end": "2026-11-16",
+            "unit_contexts": [{
+                "unit_id": 121, "address": "34 Huffman Road - Unit A",
+                "advertised_rent": "1550.00", "days_on_market": 10,
+                "rentengine_status": "Available", "price_changes": [],
+                "since_listed": {}, "since_listed_date_display": None,
+                "upcoming_tours": [],
+            }],
+        },
+        {
+            "period_start": "2026-11-24", "period_end": "2026-11-30",
+            "unit_contexts": [{
+                "unit_id": 121, "address": "34 Huffman Road - Unit A",
+                "advertised_rent": "1550.00", "days_on_market": 24,
+                "rentengine_status": "Available", "price_changes": [],
+                "since_listed": {"leads": 6, "showings_completed": 1, "applications_received": 0},
+                "since_listed_date_display": "Nov 5", "upcoming_tours": [],
+            }],
+        },
+    ]
+    events = from_leasing_snapshots(snaps, "2026-11-01", "2026-11-30")
+    assert len([e for e in events if e.kind == "listing_status"]) == 1
+
+
+def test_non_available_unit_no_status():
+    snap = {
+        "period_start": "2026-11-24", "period_end": "2026-11-30",
+        "unit_contexts": [{
+            "unit_id": 200, "address": "100 Main St",
+            "advertised_rent": "1500.00", "days_on_market": 0,
+            "rentengine_status": "Leased", "price_changes": [],
+            "since_listed": {}, "since_listed_date_display": None,
+            "upcoming_tours": [],
+        }],
+    }
+    events = from_leasing_snapshots([snap], "2026-11-01", "2026-11-30")
+    assert len([e for e in events if e.kind == "listing_status"]) == 0
+
+
+def test_status_since_date_for_old_listing():
+    """since_listed_date_display 'Sep 20' in a Nov note resolves via past_only."""
+    snap = {
+        "period_start": "2026-11-24", "period_end": "2026-11-30",
+        "unit_contexts": [{
+            "unit_id": 300, "address": "50 Elm St - Unit B",
+            "advertised_rent": "1200.00", "days_on_market": 70,
+            "rentengine_status": "Available", "price_changes": [],
+            "since_listed": {"leads": 10, "showings_completed": 3, "applications_received": 0},
+            "since_listed_date_display": "Sep 20", "upcoming_tours": [],
+        }],
+    }
+    events = from_leasing_snapshots([snap], "2026-11-01", "2026-11-30")
+    status = [e for e in events if e.kind == "listing_status"][0]
+    assert status.since == "2026-09-20"
+
+
+def test_status_drops_past_tour():
+    """A tour dated within the month is NOT shown (only future tours shown)."""
+    snap = {
+        "period_start": "2026-11-17", "period_end": "2026-11-23",
+        "unit_contexts": [{
+            "unit_id": 121, "address": "34 Huffman Road - Unit A",
+            "advertised_rent": "1550.00", "days_on_market": 10,
+            "rentengine_status": "Available", "price_changes": [],
+            "since_listed": {}, "since_listed_date_display": None,
+            "upcoming_tours": ["Nov 25 at 10:00am"],
+        }],
+    }
+    events = from_leasing_snapshots([snap], "2026-11-01", "2026-11-30")
+    status = [e for e in events if e.kind == "listing_status"][0]
+    assert "tour" not in status.fact_text
+
+
+def test_status_drops_unparseable_tour():
+    """Unparseable tour string is silently dropped."""
+    snap = {
+        "period_start": "2026-11-24", "period_end": "2026-11-30",
+        "unit_contexts": [{
+            "unit_id": 121, "address": "34 Huffman Road - Unit A",
+            "advertised_rent": "1550.00", "days_on_market": 24,
+            "rentengine_status": "Available", "price_changes": [],
+            "since_listed": {}, "since_listed_date_display": None,
+            "upcoming_tours": ["sometime soon"],
+        }],
+    }
+    events = from_leasing_snapshots([snap], "2026-11-01", "2026-11-30")
+    status = [e for e in events if e.kind == "listing_status"][0]
+    assert "tour" not in status.fact_text
+
+
+def test_days_on_market_singular():
+    """DOM == 1 renders '1 day on market', not '1 days'."""
+    snap = {
+        "period_start": "2026-11-24", "period_end": "2026-11-30",
+        "unit_contexts": [{
+            "unit_id": 121, "address": "34 Huffman Road - Unit A",
+            "advertised_rent": "1550.00", "days_on_market": 1,
+            "rentengine_status": "Available", "price_changes": [],
+            "since_listed": {}, "since_listed_date_display": None,
+            "upcoming_tours": [],
+        }],
+    }
+    events = from_leasing_snapshots([snap], "2026-11-01", "2026-11-30")
+    status = [e for e in events if e.kind == "listing_status"][0]
+    assert "1 day on market" in status.fact_text
+    assert "1 days" not in status.fact_text
+
+
+def test_format_rent_non_finite():
+    """nan and inf must return None, never raise."""
+    assert _format_rent("nan") is None
+    assert _format_rent("inf") is None
+    assert _format_rent("-inf") is None
+    assert _format_rent(float("nan")) is None
+    assert _format_rent(float("inf")) is None
+
+
+# =====================================================================
+# 13. Leasing snapshots — safety and shape
+# =====================================================================
+
+def test_no_listed_or_application_events():
+    """from_leasing_snapshots never emits kind='listed' or 'application'."""
+    snap = {
+        "period_start": "2026-11-17", "period_end": "2026-11-23",
+        "unit_contexts": [{
+            "unit_id": 145, "address": "90 Moody Avenue - Unit #2",
+            "advertised_rent": "1795.00", "days_on_market": 4,
+            "rentengine_status": "Available",
+            "price_changes": [
+                {"old_rent": "1850.00", "new_rent": "1795.00", "date_display": "Nov 18"},
+            ],
+            "since_listed": {}, "since_listed_date_display": None,
+            "upcoming_tours": [],
+            "applications": [{"name": "John Doe"}],
+        }],
+    }
+    events = from_leasing_snapshots([snap], "2026-11-01", "2026-11-30")
+    kinds = {e.kind for e in events}
+    assert "listed" not in kinds
+    assert "application" not in kinds
+
+
+def test_address_split_simple():
+    addr, unit = _split_leasing_address("90 Moody Avenue - Unit #2")
+    assert addr == "90 Moody Avenue"
+    assert unit == "Unit #2"
+
+
+def test_address_split_multi_dash():
+    addr, unit = _split_leasing_address("34 Huffman Road - Unit A - Top Level Unit")
+    assert addr == "34 Huffman Road"
+    assert unit == "Unit A - Top Level Unit"
+
+
+def test_address_without_unit():
+    addr, unit = _split_leasing_address("100 Main St")
+    assert addr == "100 Main St"
+    assert unit == ""
+
+
+def test_excluded_fields_never_leak():
+    """Sentinel values in excluded fields must never appear in any event."""
+    snap = {
+        "period_start": "2026-11-24", "period_end": "2026-11-30",
+        "unit_contexts": [{
+            "unit_id": 121, "address": "34 Huffman Road - Unit A",
+            "advertised_rent": "1550.00", "days_on_market": 24,
+            "rentengine_status": "Available",
+            "price_changes": [
+                {"old_rent": "1475.00", "new_rent": "1550.00", "date_display": "Nov 6"},
+            ],
+            "since_listed": {"leads": 6, "showings_completed": 1, "applications_received": 0},
+            "since_listed_date_display": "Nov 5",
+            "upcoming_tours": ["Dec 4 at 2:00pm"],
+            # Excluded fields with sentinels
+            "market": {"data": "SENTINEL_MARKET"},
+            "feedback": ["SENTINEL_FEEDBACK"],
+            "team_notes": ["SENTINEL_TEAMNOTE"],
+            "segment_benchmark": {"key": "SENTINEL_BENCH"},
+            "ai_result": "SENTINEL_AI",
+            "edited_notes": "SENTINEL_EDITED",
+            "recommended_actions": "SENTINEL_REC_ACTION",
+            "touchpoints_calls": "SENTINEL_TOUCHPOINTS",
+            "new_leads_delta": "SENTINEL_DELTA",
+            "price_review_suggested": "SENTINEL_REVIEW",
+        }],
+    }
+    events = from_leasing_snapshots([snap], "2026-11-01", "2026-11-30")
+    sentinels = [
+        "SENTINEL_MARKET", "SENTINEL_FEEDBACK", "SENTINEL_TEAMNOTE",
+        "SENTINEL_BENCH", "SENTINEL_AI", "SENTINEL_EDITED",
+        "SENTINEL_REC_ACTION", "SENTINEL_TOUCHPOINTS", "SENTINEL_DELTA",
+        "SENTINEL_REVIEW",
+    ]
+    for ev in events:
+        for s in sentinels:
+            assert s not in ev.fact_text, f"{s} leaked into fact_text"
+            assert s not in ev.address, f"{s} leaked into address"
+            assert s not in ev.unit_number, f"{s} leaked into unit_number"
+
+
+def test_no_pipe_in_fact_text():
+    """fact_text must never contain '|' — renderers use it as a separator."""
+    snap = {
+        "period_start": "2026-11-24", "period_end": "2026-11-30",
+        "unit_contexts": [{
+            "unit_id": 121, "address": "34 Huffman Road - Unit A",
+            "advertised_rent": "1550.00", "days_on_market": 24,
+            "rentengine_status": "Available",
+            "price_changes": [
+                {"old_rent": "1475.00", "new_rent": "1550.00", "date_display": "Nov 6"},
+            ],
+            "since_listed": {"leads": 6, "showings_completed": 1, "applications_received": 0},
+            "since_listed_date_display": "Nov 5",
+            "upcoming_tours": ["Dec 4 at 2:00pm"],
+        }],
+    }
+    events = from_leasing_snapshots([snap], "2026-11-01", "2026-11-30")
+    for ev in events:
+        assert "|" not in ev.fact_text, f"pipe in fact_text: {ev.fact_text}"
+
+
+def test_malformed_input_does_not_raise():
+    """Missing keys, None values, empty lists — never raises."""
+    # Empty list
+    assert from_leasing_snapshots([], "2026-11-01", "2026-11-30") == []
+
+    # Missing keys
+    assert from_leasing_snapshots([{}], "2026-11-01", "2026-11-30") == []
+
+    # None unit_contexts
+    result = from_leasing_snapshots(
+        [{"period_start": "2026-11-01", "period_end": "2026-11-07",
+          "unit_contexts": None}],
+        "2026-11-01", "2026-11-30",
+    )
+    assert result == []
+
+    # Missing unit_id
+    result = from_leasing_snapshots(
+        [{"period_start": "2026-11-01", "period_end": "2026-11-07",
+          "unit_contexts": [{"address": "X"}]}],
+        "2026-11-01", "2026-11-30",
+    )
+    assert result == []
+
+    # None advertised_rent + None price_changes + None upcoming_tours
+    result = from_leasing_snapshots(
+        [{"period_start": "2026-11-01", "period_end": "2026-11-07",
+          "unit_contexts": [{
+              "unit_id": 1, "address": "X",
+              "advertised_rent": None, "days_on_market": None,
+              "rentengine_status": "Available",
+              "price_changes": None, "since_listed": None,
+              "since_listed_date_display": None, "upcoming_tours": None,
+          }]}],
+        "2026-11-01", "2026-11-30",
+    )
+    assert isinstance(result, list)
+    for ev in result:
+        assert isinstance(ev, FeedEvent)
+
+
+def test_render_watching_line_shape():
+    """Watching renderer produces correct line shape for a leasing status event."""
+    snap = {
+        "period_start": "2026-11-24", "period_end": "2026-11-30",
+        "unit_contexts": [{
+            "unit_id": 145, "address": "90 Moody Avenue - Unit #2",
+            "advertised_rent": "1795.00", "days_on_market": 11,
+            "rentengine_status": "Available", "price_changes": [],
+            "since_listed": {"leads": 1, "showings_completed": 0, "applications_received": 0},
+            "since_listed_date_display": "Nov 18", "upcoming_tours": [],
+        }],
+    }
+    events = from_leasing_snapshots([snap], "2026-11-01", "2026-11-30")
+    status = [e for e in events if e.kind == "listing_status"]
+    assert len(status) == 1
+
+    feed, watching = build_feed(status, "2026-11-01", "2026-11-30")
+    assert len(feed) == 0
+    assert len(watching) == 1
+
+    block = render_watching_block(watching)
+    lines = block.split("\n")
+    assert lines[0] == "=== Watching ==="
+    assert len(lines) == 2
+    line = lines[1]
+    assert line.startswith("- 90 Moody Avenue - Unit #2 | listing_status | ")
+    assert line.endswith(" | since 2026-11-18")
