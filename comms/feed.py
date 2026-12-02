@@ -526,6 +526,90 @@ def from_leasing_snapshots(weekly_snapshots, month_start, month_end):
 
 
 # ---------------------------------------------------------------------------
+# Maintenance text index (pure — no Django imports)
+# ---------------------------------------------------------------------------
+
+_TEXT_INDEX_FIELDS = ("title", "ai_summary", "vendor_name", "date_closed")
+
+
+def build_maintenance_text_index(weekly_snapshots):
+    """Build a {work_order_number: {title, ai_summary, vendor_name, date_closed}} index.
+
+    weekly_snapshots: list of dicts with "work_order_snapshot" holding
+    buckets (open/scheduled/completed/cancelled), each a list of property
+    groups with a "work_orders" list.  Ordered oldest-first; later
+    snapshots overwrite earlier ones for the same work_order_number.
+    """
+    index = {}
+    for snap in weekly_snapshots or []:
+        if not isinstance(snap, dict):
+            continue
+        wo_snap = snap.get("work_order_snapshot")
+        if not isinstance(wo_snap, dict):
+            continue
+        for bucket in ("open", "scheduled", "completed", "cancelled"):
+            groups = wo_snap.get(bucket)
+            if not isinstance(groups, list):
+                continue
+            for group in groups:
+                if not isinstance(group, dict):
+                    continue
+                work_orders = group.get("work_orders")
+                if not isinstance(work_orders, list):
+                    continue
+                for wo in work_orders:
+                    if not isinstance(wo, dict):
+                        continue
+                    wo_num = wo.get("work_order_number")
+                    if wo_num is None:
+                        continue
+                    index[str(wo_num)] = {
+                        "title": wo.get("title") or "",
+                        "ai_summary": wo.get("ai_summary") or "",
+                        "vendor_name": wo.get("vendor_name") or "",
+                        "date_closed": wo.get("date_closed") or None,
+                    }
+    return index
+
+
+def maintenance_fact_text(work_order_number, event_date, category, text_index):
+    """Return a clean one-line description for a work order.
+
+    Uses text_index (from build_maintenance_text_index) when available,
+    otherwise falls back to category-based text.  Never raises.
+    """
+    try:
+        entry = None
+        if isinstance(text_index, dict):
+            entry = text_index.get(str(work_order_number))
+
+        if isinstance(entry, dict) and entry.get("title"):
+            title = entry["title"]
+            dc = entry.get("date_closed") or ""
+            ed = event_date or ""
+            summary = entry.get("ai_summary") or ""
+            if dc and ed and dc != ed:
+                text = title
+            elif summary:
+                text = f"{title}: {summary}"
+            else:
+                text = title
+        elif isinstance(category, str) and category:
+            words = category.split()
+            if len(words) == 1 and category[0].isupper() and category[1:].islower():
+                text = f"{category[0].lower()}{category[1:]} work"
+            else:
+                text = f"{category} work"
+        else:
+            text = "maintenance work"
+
+        text = text.replace("|", ",")
+        return " ".join(text.split()).strip()
+    except Exception:
+        return "maintenance work"
+
+
+# ---------------------------------------------------------------------------
 # Feed builder
 # ---------------------------------------------------------------------------
 

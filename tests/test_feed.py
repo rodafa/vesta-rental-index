@@ -8,6 +8,8 @@ from comms.feed import (
     FeedEvent,
     from_mason_fact,
     from_process_fact,
+    build_maintenance_text_index,
+    maintenance_fact_text,
     from_lease_fact,
     from_leasing_snapshots,
     build_feed,
@@ -1104,3 +1106,254 @@ def test_render_watching_line_shape():
     line = lines[1]
     assert line.startswith("- 90 Moody Avenue - Unit #2 | listing_status | ")
     assert line.endswith(" | since 2026-11-18")
+
+
+# =====================================================================
+# Maintenance text index + fact text
+# =====================================================================
+
+def _wo_snapshot(**bucket_lists):
+    """Build a work_order_snapshot dict from bucket keyword args."""
+    return {b: bucket_lists.get(b, []) for b in ("open", "scheduled", "completed", "cancelled")}
+
+
+def _snap(wo_snapshot, period_start="2026-11-01", period_end="2026-11-07"):
+    return {
+        "period_start": period_start,
+        "period_end": period_end,
+        "work_order_snapshot": wo_snapshot,
+    }
+
+
+def test_text_index_basic():
+    wo = {
+        "work_order_number": "100749",
+        "title": "Driveway gravel regrade and drainage",
+        "ai_summary": "KW EarthWorx redistributed displaced gravel.",
+        "vendor_name": "KW EarthWorx - Koltyn",
+        "date_closed": "2026-10-26",
+        "description": "SHOULD NOT APPEAR",
+    }
+    snap = _snap(_wo_snapshot(completed=[{"work_orders": [wo]}]))
+    idx = build_maintenance_text_index([snap])
+    assert "100749" in idx
+    entry = idx["100749"]
+    assert entry["title"] == "Driveway gravel regrade and drainage"
+    assert entry["ai_summary"] == "KW EarthWorx redistributed displaced gravel."
+    assert entry["vendor_name"] == "KW EarthWorx - Koltyn"
+    assert entry["date_closed"] == "2026-10-26"
+    assert len(entry) == 4  # only the four allowed fields
+
+
+def test_text_index_latest_wins():
+    wo_old = {
+        "work_order_number": "100749",
+        "title": "Old title",
+        "ai_summary": "Old summary.",
+        "vendor_name": "Old vendor",
+        "date_closed": None,
+    }
+    wo_new = {
+        "work_order_number": "100749",
+        "title": "New title",
+        "ai_summary": "New summary.",
+        "vendor_name": "New vendor",
+        "date_closed": "2026-11-15",
+    }
+    snap1 = _snap(_wo_snapshot(open=[{"work_orders": [wo_old]}]),
+                   period_start="2026-11-01", period_end="2026-11-07")
+    snap2 = _snap(_wo_snapshot(completed=[{"work_orders": [wo_new]}]),
+                   period_start="2026-11-08", period_end="2026-11-14")
+    idx = build_maintenance_text_index([snap1, snap2])
+    assert idx["100749"]["title"] == "New title"
+    assert idx["100749"]["ai_summary"] == "New summary."
+    assert idx["100749"]["date_closed"] == "2026-11-15"
+
+
+def test_text_index_all_buckets():
+    wo_open = {"work_order_number": "1", "title": "A"}
+    wo_sched = {"work_order_number": "2", "title": "B"}
+    wo_comp = {"work_order_number": "3", "title": "C"}
+    wo_canc = {"work_order_number": "4", "title": "D"}
+    snap = _snap(_wo_snapshot(
+        open=[{"work_orders": [wo_open]}],
+        scheduled=[{"work_orders": [wo_sched]}],
+        completed=[{"work_orders": [wo_comp]}],
+        cancelled=[{"work_orders": [wo_canc]}],
+    ))
+    idx = build_maintenance_text_index([snap])
+    assert set(idx.keys()) == {"1", "2", "3", "4"}
+
+
+def test_text_index_skips_missing_number():
+    wo_ok = {"work_order_number": "10", "title": "OK"}
+    wo_bad = {"title": "No number"}  # no work_order_number key
+    wo_none = {"work_order_number": None, "title": "None number"}
+    snap = _snap(_wo_snapshot(open=[{"work_orders": [wo_ok, wo_bad, wo_none]}]))
+    idx = build_maintenance_text_index([snap])
+    assert list(idx.keys()) == ["10"]
+
+
+def test_text_index_excludes_raw_fields():
+    wo = {
+        "work_order_number": "50",
+        "title": "Patch ceiling hole",
+        "ai_summary": "Fixed.",
+        "vendor_name": "V",
+        "date_closed": "2026-11-01",
+        "description": "SENTINEL_DESC",
+        "_raw_description": "SENTINEL_RAW",
+        "scope_of_work": "SENTINEL_SCOPE",
+        "zi_human_summary": "SENTINEL_ZI",
+    }
+    snap = _snap(_wo_snapshot(completed=[{"work_orders": [wo]}]))
+    idx = build_maintenance_text_index([snap])
+    idx_repr = repr(idx)
+    assert "SENTINEL_DESC" not in idx_repr
+    assert "SENTINEL_RAW" not in idx_repr
+    assert "SENTINEL_SCOPE" not in idx_repr
+    assert "SENTINEL_ZI" not in idx_repr
+
+
+def test_text_index_malformed_never_raises():
+    # None snapshot
+    assert build_maintenance_text_index(None) == {}
+    # None in list
+    assert build_maintenance_text_index([None]) == {}
+    # Non-dict entry in work_orders
+    snap = _snap({"completed": [{"work_orders": ["not a dict", 42, None]}]})
+    assert build_maintenance_text_index([snap]) == {}
+    # Empty list
+    assert build_maintenance_text_index([]) == {}
+    # Missing buckets entirely
+    snap2 = _snap({})
+    assert build_maintenance_text_index([snap2]) == {}
+    # work_order_snapshot is None
+    snap3 = {"period_start": "2026-11-01", "period_end": "2026-11-07",
+             "work_order_snapshot": None}
+    assert build_maintenance_text_index([snap3]) == {}
+
+
+def test_fact_text_title_and_summary():
+    idx = {
+        "100942": {
+            "title": "Patch ceiling hole",
+            "ai_summary": "Ezequiel patched the ceiling hole on October 26th.",
+            "vendor_name": "Ezequiel",
+            "date_closed": "2026-10-26",
+        },
+    }
+    result = maintenance_fact_text("100942", "2026-10-26", "Maintenance", idx)
+    assert result == "Patch ceiling hole: Ezequiel patched the ceiling hole on October 26th."
+
+
+def test_fact_text_title_only_on_date_disagreement():
+    idx = {
+        "100942": {
+            "title": "Exterior painting",
+            "ai_summary": "Wilson AAX Painting LLC completed the full exterior painting on November 20th.",
+            "vendor_name": "Wilson AAX Painting LLC",
+            "date_closed": "2026-10-01",
+        },
+    }
+    result = maintenance_fact_text("100942", "2026-11-03", "Maintenance", idx)
+    assert result == "Exterior painting"
+    assert "Wilson AAX" not in result
+
+
+def test_fact_text_title_only_when_no_summary():
+    idx = {
+        "100239": {
+            "title": "Install closet shelving",
+            "ai_summary": "",
+            "vendor_name": "",
+            "date_closed": None,
+        },
+    }
+    result = maintenance_fact_text("100239", "2026-11-05", "Maintenance", idx)
+    assert result == "Install closet shelving"
+
+
+def test_fact_text_dates_agree_uses_summary():
+    idx = {
+        "100906": {
+            "title": "Propane tank fill-up",
+            "ai_summary": "2020 Rentals completed the propane tank fill-up on October 29th.",
+            "vendor_name": "2020 Rentals",
+            "date_closed": "2026-10-29",
+        },
+    }
+    result = maintenance_fact_text("100906", "2026-10-29", "Maintenance", idx)
+    assert "Propane tank fill-up" in result
+    assert "2020 Rentals completed" in result
+
+
+def test_fact_text_missing_event_date_uses_summary():
+    idx = {
+        "100906": {
+            "title": "Propane tank fill-up",
+            "ai_summary": "2020 Rentals completed the propane tank fill-up.",
+            "vendor_name": "2020 Rentals",
+            "date_closed": "2026-10-29",
+        },
+    }
+    result = maintenance_fact_text("100906", None, "Maintenance", idx)
+    assert "Propane tank fill-up" in result
+    assert "2020 Rentals completed" in result
+
+
+def test_fact_text_fallback_with_category():
+    result = maintenance_fact_text("99999", "2026-11-01", "Plumbing", {})
+    assert result == "plumbing work"
+
+
+def test_fact_text_fallback_multiword_category():
+    result = maintenance_fact_text("99999", "2026-11-01", "Appliance Repair", {})
+    assert result == "Appliance Repair work"
+
+
+def test_fact_text_fallback_no_category():
+    assert maintenance_fact_text("99999", "2026-11-01", None, {}) == "maintenance work"
+    assert maintenance_fact_text("99999", "2026-11-01", "", {}) == "maintenance work"
+
+
+def test_fact_text_strips_pipe():
+    idx = {
+        "200": {
+            "title": "Fix faucet | kitchen",
+            "ai_summary": "Done | billed.",
+            "vendor_name": "V",
+            "date_closed": "2026-11-01",
+        },
+    }
+    result = maintenance_fact_text("200", "2026-11-01", "", idx)
+    assert "|" not in result
+
+
+def test_fact_text_collapses_whitespace():
+    idx = {
+        "300": {
+            "title": "Fix roof",
+            "ai_summary": "Vendor patched\n  the\n\nroof  leak.",
+            "vendor_name": "V",
+            "date_closed": "2026-11-01",
+        },
+    }
+    result = maintenance_fact_text("300", "2026-11-01", "", idx)
+    assert "\n" not in result
+    assert "  " not in result
+    assert "Fix roof: Vendor patched the roof leak." == result
+
+
+def test_fact_text_never_raises():
+    # int as work_order_number
+    assert isinstance(maintenance_fact_text(12345, None, None, {}), str)
+    # None as text_index — category "X" is non-empty so falls back to category
+    assert maintenance_fact_text("1", "2026-11-01", "X", None) == "X work"
+    assert maintenance_fact_text("1", "2026-11-01", None, None) == "maintenance work"
+    # list as text_index
+    assert maintenance_fact_text("1", "2026-11-01", None, [1, 2]) == "maintenance work"
+    # all None
+    assert maintenance_fact_text(None, None, None, None) == "maintenance work"
+    # int as text_index
+    assert maintenance_fact_text("1", "2026-11-01", "Plumbing", 42) == "plumbing work"
