@@ -1179,12 +1179,6 @@ def get_portfolio_mason_maintenance_facts(
             )
             if effective:
                 wo_cost = costs.get(rv_id) if rv_id else None
-                if (
-                    not wo_cost
-                    and not _is_safety_or_habitability(local_wo)
-                    and not wo.get("_is_inspection")
-                ):
-                    continue
                 completed.append({
                     "address": address,
                     "unit_number": unit_number,
