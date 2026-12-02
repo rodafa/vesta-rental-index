@@ -938,12 +938,6 @@ def _build_single_portfolio_prompt(section, period_start):
         else:
             parts.append("Maintenance: No activity this period.")
 
-    # Maintenance summary line (always present for count context)
-    maint = section.get("maintenance", {})
-    summary_line = maint.get("summary_line", "")
-    if summary_line:
-        parts.append(f"Maintenance counts: {summary_line}")
-
     if has_unattributed:
         parts.append(
             "Unattributed maintenance costs: yes — additional maintenance "
@@ -971,9 +965,18 @@ def _build_single_portfolio_prompt(section, period_start):
         "generic energy assessment. 2-3 sentences max, fewer if the month was "
         "quiet.\n"
         "2. A \"maintenance_summary\" — bullet list grouped by property "
-        "address. Each bullet is ONE SENTENCE, MAX 20 WORDS: what was done + "
-        "cost (exactly as stated in Cost Facts). No vendor findings, no "
-        "history of prior visits, no QA detail. "
+        "address. Each bullet is ONE SENTENCE, MAX 20 WORDS. "
+        "Every bullet NAMES the item using the title from its Feed line "
+        "(e.g. \"Kitchen sink leak repaired\"). "
+        "If Cost Facts gives a cost for that item, append it "
+        "(e.g. \"Kitchen sink leak repaired — <cost exactly as stated in Cost Facts>\"). "
+        "If there is no cost, the bullet is just the named item and outcome. "
+        "NEVER write \"no additional cost\", \"no cost\", or any phrase that "
+        "implies a cost existed. If there is no cost, say nothing about cost. "
+        "NEVER state how many items were completed, open, or in progress. "
+        "NEVER write \"one item\", \"two work orders\", or any numeric count. "
+        "If an item has no title worth naming, leave it out entirely. "
+        "No vendor findings, no history of prior visits, no QA detail. "
         "If unattributed maintenance costs are flagged, end with a bullet: "
         '"Additional maintenance expenses are detailed in your owner '
         'statement."\n'
