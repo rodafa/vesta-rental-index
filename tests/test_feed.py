@@ -1874,3 +1874,117 @@ def test_positional_construction_with_since():
     assert ev.since == "2026-10-01"
     assert ev.unit_id is None
     assert ev.scheduled_date is None
+
+
+# =====================================================================
+# 17. Stage 9 commit 3 — compute_quiet_rollup
+# =====================================================================
+
+from comms.feed import compute_quiet_rollup
+
+
+def _units_list(*specs):
+    """Build a units_list from (unit_id, address, unit_number) tuples."""
+    return [
+        {"unit_id": uid, "address": addr, "unit_number": un}
+        for uid, addr, un in specs
+    ]
+
+
+def test_quiet_rollup_case1_resolved_by_unit_id():
+    """Case 1: event with unit_id removes that PK from quiet pool."""
+    units = _units_list((1, "100 Main", ""), (2, "200 Oak", ""))
+    feed = [FeedEvent("2026-11-01", "100 Main", "", "done", "x", "done", "mason", "k1", unit_id=1)]
+    result = compute_quiet_rollup(feed, [], units)
+    assert result["remaining"] == 1
+    assert result["suppress"] is False
+    assert result["unresolved_events"] == []
+
+
+def test_quiet_rollup_case1_resolved_by_string_match():
+    """Case 1: event without unit_id but exact string match resolves."""
+    units = _units_list((1, "100 Main", "A"), (2, "100 Main", "B"))
+    feed = [FeedEvent("2026-11-01", "100 Main", "A", "done", "x", "done", "mason", "k1")]
+    result = compute_quiet_rollup(feed, [], units)
+    assert result["remaining"] == 1  # only unit B remains
+    assert result["suppress"] is False
+
+
+def test_quiet_rollup_case1_single_unit_fallback():
+    """Case 1: single-unit address resolves even without unit_number."""
+    units = _units_list((1, "100 Main", ""))
+    feed = [FeedEvent("2026-11-01", "100 Main", "", "done", "x", "done", "mason", "k1")]
+    result = compute_quiet_rollup(feed, [], units)
+    assert result["remaining"] == 0
+    assert result["suppress"] is False
+
+
+def test_quiet_rollup_case2_known_address_multi_unit():
+    """Case 2: unresolved event at known multi-unit address removes all units there."""
+    units = _units_list((1, "100 Main", "A"), (2, "100 Main", "B"), (3, "200 Oak", ""))
+    # Event has the right address but wrong unit_number — no exact match, multi-unit
+    feed = [FeedEvent("2026-11-01", "100 Main", "C", "done", "x", "done", "mason", "k1")]
+    result = compute_quiet_rollup(feed, [], units)
+    assert result["remaining"] == 1  # only 200 Oak remains
+    assert result["suppress"] is False
+
+
+def test_quiet_rollup_case3_unmappable_suppresses():
+    """Case 3: unmappable address suppresses quiet sentence entirely."""
+    units = _units_list((1, "100 Main", ""), (2, "200 Oak", ""))
+    feed = [FeedEvent("2026-11-01", "999 Unknown", "", "done", "x", "done", "mason", "k1")]
+    result = compute_quiet_rollup(feed, [], units)
+    assert result["remaining"] == 0
+    assert result["suppress"] is True
+    assert len(result["unresolved_events"]) == 1
+    assert result["unresolved_events"][0]["address"] == "999 Unknown"
+
+
+def test_quiet_rollup_case3_flag_contents():
+    """Case 3 flag includes address, unit_number, source, kind."""
+    units = _units_list((1, "100 Main", ""))
+    feed = [FeedEvent("2026-11-01", "NOWHERE", "X", "done", "stuff", "done", "leadsimple", "k1")]
+    result = compute_quiet_rollup(feed, [], units)
+    flag = result["unresolved_events"][0]
+    assert flag == {"address": "NOWHERE", "unit_number": "X", "source": "leadsimple", "kind": "done"}
+
+
+def test_quiet_rollup_watching_events_counted():
+    """Watching events also remove units from quiet pool."""
+    units = _units_list((1, "100 Main", ""), (2, "200 Oak", ""))
+    watching = [FeedEvent(None, "200 Oak", "", "open", "x", "open", "mason", "k1", unit_id=2)]
+    result = compute_quiet_rollup([], watching, units)
+    assert result["remaining"] == 1  # 100 Main remains
+
+
+def test_quiet_rollup_all_active():
+    """All units active -> remaining = 0, no suppression."""
+    units = _units_list((1, "100 Main", ""), (2, "200 Oak", ""))
+    feed = [
+        FeedEvent("2026-11-01", "100 Main", "", "done", "x", "done", "mason", "k1", unit_id=1),
+        FeedEvent("2026-11-02", "200 Oak", "", "done", "y", "done", "mason", "k2", unit_id=2),
+    ]
+    result = compute_quiet_rollup(feed, [], units)
+    assert result["remaining"] == 0
+    assert result["suppress"] is False
+
+
+def test_quiet_rollup_empty_events():
+    """No events -> all units quiet."""
+    units = _units_list((1, "100 Main", ""), (2, "200 Oak", ""))
+    result = compute_quiet_rollup([], [], units)
+    assert result["remaining"] == 2
+    assert result["suppress"] is False
+
+
+def test_quiet_rollup_mixed_cases():
+    """Mix of resolved (case 1) and unmappable (case 3) -> suppress wins."""
+    units = _units_list((1, "100 Main", "A"), (2, "100 Main", "B"), (3, "200 Oak", ""))
+    feed = [
+        FeedEvent("2026-11-01", "100 Main", "A", "done", "x", "done", "mason", "k1", unit_id=1),
+        FeedEvent("2026-11-02", "NOWHERE", "", "done", "y", "done", "mason", "k2"),
+    ]
+    result = compute_quiet_rollup(feed, [], units)
+    # Case 3 occurred -> suppress = True, remaining = 0
+    assert result["suppress"] is True
+    assert result["remaining"] == 0

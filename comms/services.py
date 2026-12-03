@@ -1498,10 +1498,10 @@ def _render_notes_html(context):
                             continue
                         _render_process_block(parts, process, escape)
 
-            # Quiet roll-up
-            active_unit_count = len(units_with_activity)
-            remaining = unit_count - active_unit_count
-            if remaining > 0:
+            # Quiet roll-up (precomputed by compute_quiet_rollup)
+            qr = section.get("quiet_rollup", {})
+            if not qr.get("suppress") and qr.get("remaining", 0) > 0:
+                remaining = qr["remaining"]
                 parts.append(
                     f'<p style="margin:12px 0; font-family:Georgia,serif; '
                     f'font-size:14px; line-height:1.4; color:#9ca3af; font-style:italic;">'
@@ -1641,6 +1641,7 @@ def build_portfolio_section(
         units_list.append({
             "address": unit.property.address_line_1,
             "unit_number": unit.unit_number or "",
+            "unit_id": unit.pk,
             "property_id": unit.property_id,
             "is_multi_unit": sibling_count > 1,
         })
@@ -1724,6 +1725,7 @@ def build_portfolio_section(
     from comms.feed import (
         from_mason_fact, recommendation_event, from_process_fact,
         from_lease_fact, from_leasing_snapshots, build_feed,
+        compute_quiet_rollup,
     )
 
     events = []
@@ -1753,6 +1755,8 @@ def build_portfolio_section(
         events, period_start.isoformat(), period_end.isoformat(),
     )
 
+    quiet_rollup = compute_quiet_rollup(feed_events, watching_events, units_list)
+
     return {
         "portfolio_name": portfolio.name,
         "display_name": get_portfolio_display_name(portfolio),
@@ -1770,6 +1774,7 @@ def build_portfolio_section(
         "watching_events": watching_events,
         "unit_count": len(units_list),
         "units": units_list,
+        "quiet_rollup": quiet_rollup,
     }
 
 
@@ -2246,6 +2251,7 @@ def _build_single_portfolio_context(section, ai_result, period_label):
         "categories": categories,
         "unit_count": section.get("unit_count", 1),
         "units": section.get("units", []),
+        "quiet_rollup": section.get("quiet_rollup", {}),
     }
 
     return {
@@ -2491,6 +2497,11 @@ def generate_portfolio_notes(
             )
             if join_failures:
                 validation_flags["mason_join_failures"] = join_failures
+
+            # Unresolved unit events from quiet roll-up
+            qr = section.get("quiet_rollup", {})
+            if qr.get("unresolved_events"):
+                validation_flags["unresolved_unit_events"] = qr["unresolved_events"]
 
             # Render HTML fragments for this single portfolio
             period_label = _format_period_label(period_type, period_start, period_end)

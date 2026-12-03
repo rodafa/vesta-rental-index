@@ -576,6 +576,78 @@ def from_leasing_snapshots(weekly_snapshots, month_start, month_end):
 
 
 # ---------------------------------------------------------------------------
+# Quiet roll-up (pure — no Django imports)
+# ---------------------------------------------------------------------------
+
+def compute_quiet_rollup(feed_events, watching_events, units_list):
+    """
+    Unit-PK arithmetic for the quiet roll-up sentence.
+
+    Three cases per event:
+      1. Resolved to a unit PK (via unit_id or string match) → remove from quiet pool
+      2. Unresolved but address matches known units → remove all units at that address
+      3. Unmappable (address not in roster) → suppress quiet sentence entirely
+
+    String match: exact (address, unit_number) first, then single-unit-property fallback.
+
+    Returns: {"remaining": int, "suppress": bool, "unresolved_events": list}
+    """
+    from collections import defaultdict
+
+    all_pks = {u["unit_id"] for u in units_list if u.get("unit_id") is not None}
+    quiet_pool = set(all_pks)
+    suppress = False
+    unresolved = []
+
+    # Build lookup indexes from the unit roster
+    pk_by_addr_unit = {}
+    pks_by_addr = defaultdict(set)
+    for u in units_list:
+        pk = u.get("unit_id")
+        if pk is None:
+            continue
+        pk_by_addr_unit[(u["address"], u.get("unit_number", ""))] = pk
+        pks_by_addr[u["address"]].add(pk)
+
+    for ev in list(feed_events) + list(watching_events):
+        addr = getattr(ev, "address", "")
+        unit_num = getattr(ev, "unit_number", "")
+
+        # Try unit_id first
+        pk = getattr(ev, "unit_id", None)
+        if pk is not None and pk in all_pks:
+            quiet_pool.discard(pk)
+            continue
+
+        # String match: exact, then single-unit fallback
+        matched = pk_by_addr_unit.get((addr, unit_num))
+        if matched is None:
+            addr_pks = pks_by_addr.get(addr, set())
+            if len(addr_pks) == 1:
+                matched = next(iter(addr_pks))
+
+        if matched is not None:
+            quiet_pool.discard(matched)                      # case 1
+        elif pks_by_addr.get(addr):
+            for p in pks_by_addr[addr]:                      # case 2
+                quiet_pool.discard(p)
+        else:
+            suppress = True                                   # case 3
+            unresolved.append({
+                "address": addr,
+                "unit_number": unit_num,
+                "source": getattr(ev, "source", ""),
+                "kind": getattr(ev, "kind", ""),
+            })
+
+    return {
+        "remaining": 0 if suppress else len(quiet_pool),
+        "suppress": suppress,
+        "unresolved_events": unresolved,
+    }
+
+
+# ---------------------------------------------------------------------------
 # Maintenance text index (pure — no Django imports)
 # ---------------------------------------------------------------------------
 

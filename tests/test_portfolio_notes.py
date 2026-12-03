@@ -714,7 +714,7 @@ class TestFinancialsAbsentFromPrompt:
 
 
 class TestRendererStructure:
-    def _context(self, unit_count, categories, maintenance=None):
+    def _context(self, unit_count, categories, maintenance=None, quiet_rollup=None):
         """Build a renderer context for testing."""
         from comms.services import _render_notes_html
         self._render = _render_notes_html
@@ -728,6 +728,7 @@ class TestRendererStructure:
                 "units": [],
                 "maintenance": maint,
                 "categories": categories,
+                "quiet_rollup": quiet_rollup or {},
             }],
         }
 
@@ -768,7 +769,7 @@ class TestRendererStructure:
                 self._make_process("100 Main St", "A"),
                 self._make_process("200 Oak Ave", ""),
             ]),
-        ])
+        ], quiet_rollup={"remaining": 3, "suppress": False, "unresolved_events": []})
         html = _render_notes_html(ctx)
         # Per-unit headers
         assert "100 Main St" in html
@@ -784,7 +785,7 @@ class TestRendererStructure:
             self._make_category("Issues", [
                 self._make_process("100 Main St"),
             ]),
-        ])
+        ], quiet_rollup={"remaining": 2, "suppress": False, "unresolved_events": []})
         html = _render_notes_html(ctx)
         assert "units" in html.lower()
         # Should NOT say "properties"
