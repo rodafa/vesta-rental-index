@@ -155,6 +155,19 @@ class PortfolioMonthlyNote(models.Model):
         help_text="Human-reviewed/edited version of generated_note. Blank = not yet reviewed.",
     )
 
+    structured_note = models.JSONField(
+        default=dict,
+        blank=True,
+        help_text="AI-generated structured note (resolved dates, no ordinals). "
+        "Shape: {intro, timeline: [{date, line}], still_open: [{line, since}]}.",
+    )
+    approved_structured_note = models.JSONField(
+        default=dict,
+        blank=True,
+        help_text="Human-edited structured note. Blank/empty = use structured_note. "
+        "Same shape as structured_note.",
+    )
+
     status = models.CharField(
         max_length=10, choices=STATUS_CHOICES, default="draft", db_index=True
     )
