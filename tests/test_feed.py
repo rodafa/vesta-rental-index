@@ -1716,3 +1716,161 @@ def test_redact_vendor_title_only_vendor_name_falls_back_to_category():
     result = maintenance_fact_text("700", "2026-11-15", "Maintenance", idx)
     assert "KW EarthWorx" not in result
     assert result == "maintenance work"
+
+
+# =====================================================================
+# 16. Stage 9 commit 2 — unit_id and scheduled_date threading
+# =====================================================================
+
+# --- Mason: unit_id on completed, open, deferred ---
+
+def test_mason_completed_carries_unit_id():
+    fact = _mason_completed_fact(unit_id=42)
+    ev = from_mason_fact(fact, "completed")
+    assert ev.unit_id == 42
+
+
+def test_mason_open_carries_unit_id():
+    fact = _mason_open_fact(unit_id=99)
+    ev = from_mason_fact(fact, "open")
+    assert ev.unit_id == 99
+
+
+def test_mason_deferred_carries_unit_id():
+    fact = _mason_deferred_fact(unit_id=7)
+    ev = from_mason_fact(fact, "deferred")
+    assert ev.unit_id == 7
+
+
+# --- Mason: scheduled_date on open ---
+
+def test_mason_open_carries_scheduled_date():
+    fact = _mason_open_fact(scheduled_date="2026-12-05")
+    ev = from_mason_fact(fact, "open")
+    assert ev.scheduled_date == "2026-12-05"
+
+
+def test_mason_open_scheduled_date_none_when_absent():
+    fact = _mason_open_fact(scheduled_date=None)
+    ev = from_mason_fact(fact, "open")
+    assert ev.scheduled_date is None
+
+
+# --- Mason: unit_id defaults to None ---
+
+def test_mason_completed_unit_id_none_when_absent():
+    fact = _mason_completed_fact()  # no unit_id key
+    ev = from_mason_fact(fact, "completed")
+    assert ev.unit_id is None
+
+
+# --- recommendation_event: unit_id ---
+
+def test_recommendation_event_carries_unit_id():
+    fact = _mason_completed_fact(
+        work_performed_note="We recommend replacing the water heater",
+        unit_id=55,
+    )
+    rec = recommendation_event(fact)
+    assert rec is not None
+    assert rec.unit_id == 55
+
+
+# --- from_process_fact: unit_id on open and closed ---
+
+def test_process_fact_open_carries_unit_id():
+    fact = _process_fact(unit_id=101)
+    ev = from_process_fact(fact)
+    assert ev.unit_id == 101
+
+
+def test_process_fact_closed_carries_unit_id():
+    fact = _process_fact(closed_at="2026-11-20T14:00:00-05:00", unit_id=102)
+    ev = from_process_fact(fact)
+    assert ev.unit_id == 102
+
+
+def test_process_fact_unit_id_none_when_absent():
+    fact = _process_fact()  # no unit_id key
+    ev = from_process_fact(fact)
+    assert ev.unit_id is None
+
+
+# --- from_lease_fact: unit_id on dated and standing ---
+
+def test_lease_fact_dated_carries_unit_id():
+    fact = {
+        "type": "notice_given", "date": "2026-11-15",
+        "address": "123 Main St", "unit_number": "", "unit_id": 200,
+    }
+    ev = from_lease_fact(fact, "dated")
+    assert ev.unit_id == 200
+
+
+def test_lease_fact_standing_carries_unit_id():
+    fact = {
+        "type": "notice_pending_move_out",
+        "notice_date": "2026-10-01", "expected_move_out_date": "2026-12-31",
+        "rent_amount": None, "address": "789 Pine Rd", "unit_number": "",
+        "unit_id": 201,
+    }
+    ev = from_lease_fact(fact, "standing")
+    assert ev.unit_id == 201
+
+
+# --- from_leasing_snapshots: unit_id on price_change and status ---
+
+def test_leasing_price_change_carries_unit_id():
+    snaps = [{
+        "period_start": "2026-11-17", "period_end": "2026-11-23",
+        "unit_contexts": [{
+            "unit_id": 145,
+            "address": "90 Moody Avenue - Unit #2",
+            "advertised_rent": "1795.00", "days_on_market": 4,
+            "rentengine_status": "Available",
+            "price_changes": [
+                {"old_rent": "1850.00", "new_rent": "1795.00", "date_display": "Nov 18"},
+            ],
+            "since_listed": {}, "since_listed_date_display": None,
+            "upcoming_tours": [],
+        }],
+    }]
+    events = from_leasing_snapshots(snaps, "2026-11-01", "2026-11-30")
+    price = [e for e in events if e.kind == "price_change"]
+    assert len(price) == 1
+    assert price[0].unit_id == 145
+
+
+def test_leasing_status_carries_unit_id():
+    snaps = [{
+        "period_start": "2026-11-24", "period_end": "2026-11-30",
+        "unit_contexts": [{
+            "unit_id": 300,
+            "address": "50 Elm St - Unit B",
+            "advertised_rent": "1200.00", "days_on_market": 70,
+            "rentengine_status": "Available", "price_changes": [],
+            "since_listed": {"leads": 10, "showings_completed": 3, "applications_received": 0},
+            "since_listed_date_display": "Sep 20", "upcoming_tours": [],
+        }],
+    }]
+    events = from_leasing_snapshots(snaps, "2026-11-01", "2026-11-30")
+    status = [e for e in events if e.kind == "listing_status"]
+    assert len(status) == 1
+    assert status[0].unit_id == 300
+
+
+# --- Positional construction backward compat ---
+
+def test_positional_construction_still_works():
+    """Existing 8-arg positional construction must still work (unit_id/scheduled_date default)."""
+    ev = FeedEvent("2026-11-01", "A St", "", "completed", "stuff", "done", "mason", "k")
+    assert ev.unit_id is None
+    assert ev.scheduled_date is None
+
+
+def test_positional_construction_with_since():
+    """9-arg positional construction (through since) still works."""
+    ev = FeedEvent("2026-11-01", "A St", "", "open", "stuff", "open", "mason", "k", "2026-10-01")
+    assert ev.since == "2026-10-01"
+    assert ev.unit_id is None
+    assert ev.scheduled_date is None

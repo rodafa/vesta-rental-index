@@ -43,6 +43,8 @@ class FeedEvent:
     source: str               # "mason" | "leadsimple" | "lease" | "leasing"
     key: str                  # dedup key
     since: str | None = None  # "YYYY-MM-DD" for watching pointers
+    unit_id: int | None = None          # core.Unit PK when resolvable
+    scheduled_date: str | None = None   # "YYYY-MM-DD" for open Mason WOs
 
     @property
     def location(self):
@@ -132,6 +134,7 @@ def from_mason_fact(fact, bucket, text_index=None):
             state="done",
             source="mason",
             key=key,
+            unit_id=fact.get("unit_id"),
         )
 
     elif bucket == "deferred":
@@ -154,6 +157,7 @@ def from_mason_fact(fact, bucket, text_index=None):
             state="deferred",
             source="mason",
             key=key,
+            unit_id=fact.get("unit_id"),
         )
 
     else:  # open
@@ -180,6 +184,8 @@ def from_mason_fact(fact, bucket, text_index=None):
             state="open",
             source="mason",
             key=key,
+            unit_id=fact.get("unit_id"),
+            scheduled_date=fact.get("scheduled_date"),
         )
 
 
@@ -209,6 +215,7 @@ def recommendation_event(fact, text_index=None):
         state="standing",
         source="mason",
         key=f"{key}:rec",
+        unit_id=fact.get("unit_id"),
     )
 
 
@@ -245,6 +252,7 @@ def from_process_fact(fact, category=""):
             state="done",
             source="leadsimple",
             key=f"process:{process_id}",
+            unit_id=fact.get("unit_id"),
         )
     else:
         # Open process — created_at as event date
@@ -263,6 +271,7 @@ def from_process_fact(fact, category=""):
             source="leadsimple",
             key=f"process:{process_id}",
             since=since,
+            unit_id=fact.get("unit_id"),
         )
 
 
@@ -289,6 +298,7 @@ def from_lease_fact(fact, group):
             state="done",
             source="lease",
             key=f"lease:{address}:{unit_number}:{kind}",
+            unit_id=fact.get("unit_id"),
         )
     else:
         # Standing situation
@@ -314,6 +324,7 @@ def from_lease_fact(fact, group):
             state="standing",
             source="lease",
             key=f"lease:{address}:{unit_number}:{kind}",
+            unit_id=fact.get("unit_id"),
         )
 
 
@@ -481,6 +492,7 @@ def from_leasing_snapshots(weekly_snapshots, month_start, month_end):
                     state="done",
                     source="leasing",
                     key=key,
+                    unit_id=uid,
                 ))
 
         # (b) Standing status from LATEST snapshot only ─────────────────
@@ -556,6 +568,7 @@ def from_leasing_snapshots(weekly_snapshots, month_start, month_end):
             source="leasing",
             key=f"leasing:{uid}:status",
             since=since_resolved,
+            unit_id=uid,
         ))
 
     events.sort(key=lambda e: (e.date or "", e.key))

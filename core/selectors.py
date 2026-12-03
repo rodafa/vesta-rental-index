@@ -51,6 +51,7 @@ def get_portfolio_lease_facts(portfolio, period_start, period_end):
             "date": lse.notice_date,
             "address": lse.unit.property.address_line_1,
             "unit_number": lse.unit.unit_number or "",
+            "unit_id": lse.unit_id,
         })
     # Moved out: move_out_date falls in period
     for lse in base_qs.filter(
@@ -61,6 +62,7 @@ def get_portfolio_lease_facts(portfolio, period_start, period_end):
             "date": lse.move_out_date,
             "address": lse.unit.property.address_line_1,
             "unit_number": lse.unit.unit_number or "",
+            "unit_id": lse.unit_id,
         })
     # Lease started (non-renewal): start_date falls in period
     for lse in base_qs.filter(
@@ -72,6 +74,7 @@ def get_portfolio_lease_facts(portfolio, period_start, period_end):
             "date": lse.start_date,
             "address": lse.unit.property.address_line_1,
             "unit_number": lse.unit.unit_number or "",
+            "unit_id": lse.unit_id,
         })
     # Lease renewed: is_renewal=True AND start_date falls in period
     for lse in base_qs.filter(
@@ -83,6 +86,7 @@ def get_portfolio_lease_facts(portfolio, period_start, period_end):
             "date": lse.start_date,
             "address": lse.unit.property.address_line_1,
             "unit_number": lse.unit.unit_number or "",
+            "unit_id": lse.unit_id,
         })
     # Standing: notice on file with future move-out
     standing_situations = []
@@ -104,6 +108,7 @@ def get_portfolio_lease_facts(portfolio, period_start, period_end):
             "rent_amount": lse.rent_amount,
             "address": lse.unit.property.address_line_1,
             "unit_number": lse.unit.unit_number or "",
+            "unit_id": lse.unit_id,
         })
     return {
         "dated_events": dated_events,

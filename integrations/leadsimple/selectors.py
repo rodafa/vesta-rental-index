@@ -85,6 +85,7 @@ def get_portfolio_pipeline_data(
             unmatched_ids.append(proc.get("id", ""))
             continue
         if unit.property.portfolio_id == portfolio.pk:
+            proc["_matched_unit_id"] = unit.pk
             portfolio_processes.append(proc)
 
     if unmatched_ids:
@@ -158,6 +159,7 @@ def get_portfolio_pipeline_data(
             "closed_at": proc.get("closed_at"),
             "address": address,
             "unit_number": unit_number,
+            "unit_id": proc.get("_matched_unit_id"),
             # Structured facts for prompt
             "status_line": status_line,
             "activity_band": activity_band,

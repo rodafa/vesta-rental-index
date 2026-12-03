@@ -1161,6 +1161,8 @@ def get_portfolio_mason_maintenance_facts(
                         "created_at": (wo.get("createdAt") or "")[:10],
                         "sc_work_done_date": wo.get("_sc_work_done_date"),
                         "local_date_closed": local_wo.date_closed.isoformat() if (local_wo and local_wo.date_closed) else None,
+                        # Defensive: line 1091 already filters out None local_wo
+                        "unit_id": local_wo.unit_id if local_wo else None,
                     })
             continue
 
@@ -1179,6 +1181,7 @@ def get_portfolio_mason_maintenance_facts(
                 "scheduled_date": str(sched) if sched else None,
                 "rentvine_id": rv_id,
                 "created_at": (wo.get("createdAt") or "")[:10],
+                "unit_id": local_wo.unit_id if local_wo else None,
             })
         elif bucket == "completed":
             effective = _completed_in_period(
@@ -1199,6 +1202,7 @@ def get_portfolio_mason_maintenance_facts(
                     "created_at": (wo.get("createdAt") or "")[:10],
                     "sc_work_done_date": wo.get("_sc_work_done_date"),
                     "local_date_closed": local_wo.date_closed.isoformat() if (local_wo and local_wo.date_closed) else None,
+                    "unit_id": local_wo.unit_id if local_wo else None,
                 })
         elif bucket == "cancelled":
             cancel_fact = {
@@ -1224,6 +1228,7 @@ def get_portfolio_mason_maintenance_facts(
                         "sc_cancelled_date": wo.get("_sc_cancelled_date"),
                         "local_date_closed": local_wo.date_closed.isoformat() if (local_wo and local_wo.date_closed) else None,
                         "created_at": (wo.get("createdAt") or "")[:10],
+                        "unit_id": local_wo.unit_id if local_wo else None,
                     })
 
     # Build cost_facts for dollar validator
