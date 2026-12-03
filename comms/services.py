@@ -82,10 +82,6 @@ MULTI-UNIT PORTFOLIO:
 - Intro: same rule as single-unit — lead with the most significant actual item.
 - Per-unit sections, headed by property address (add unit number when the \
 property has more than one unit). Order most-serious-first.
-- Quiet roll-up: "The portfolio's remaining N units had no leasing or \
-operational changes this month." Use "units" not "properties." The quiet \
-roll-up appears EXACTLY ONCE, in the body after the per-unit sections, NEVER \
-in the intro.
 - Portfolio-level maintenance line
 
 Maintenance: each Feed line already carries the date, the location and what was \
@@ -902,6 +898,12 @@ def _build_single_portfolio_prompt(section, period_start):
         "State outcome and next step only.",
         "- Open items reported after the period end may appear in "
         "What We're Watching.",
+        "- The intro and all sections describe only units that appear in the "
+        "Feed or Watching blocks. Never mention, name, or reference a unit "
+        "with no activity, and never state or imply how many units had no "
+        "activity.",
+        "- When a Watching item has a scheduled date, state only the "
+        "scheduled date. Do not also state the since date.",
         "- HARD LIMIT: 330 words total for the entire note (intro + "
         "maintenance_summary + watching + all process_summaries combined). "
         "Be concise.",
@@ -967,7 +969,7 @@ def _build_single_portfolio_prompt(section, period_start):
         "Write:\n"
         "1. A brief intro — lead with the most significant actual item, not a "
         "generic energy assessment. 2-3 sentences max, fewer if the month was "
-        "quiet. The quiet roll-up must NEVER appear in the intro.\n"
+        "quiet.\n"
         "2. A \"maintenance_summary\" — bullet list grouped by property "
         "address. Each bullet is ONE SENTENCE, MAX 20 WORDS. "
         "Every bullet NAMES the item using the title from its Feed line "

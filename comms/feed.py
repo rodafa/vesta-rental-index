@@ -950,7 +950,7 @@ def render_watching_block(watching_events):
         parts = [f"- {loc} | {ev.kind}"]
         if clean and clean != ev.kind:
             parts.append(f" | {clean}")
-        if ev.since:
+        if ev.since and not ev.scheduled_date:
             parts.append(f" | since {ev.since}")
         lines.append("".join(parts))
     return "\n".join(lines)

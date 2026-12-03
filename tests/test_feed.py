@@ -1988,3 +1988,40 @@ def test_quiet_rollup_mixed_cases():
     # Case 3 occurred -> suppress = True, remaining = 0
     assert result["suppress"] is True
     assert result["remaining"] == 0
+
+
+def test_render_watching_omits_since_when_scheduled_date_set():
+    """since tag suppressed when scheduled_date is populated."""
+    ev = FeedEvent(
+        date=None,
+        address="100 Main St",
+        unit_number="A",
+        kind="open",
+        fact_text="Broken window | status: scheduled_vendor",
+        state="open",
+        source="mason",
+        key="mason:100",
+        since="2026-10-12",
+        scheduled_date="2026-12-08",
+    )
+    block = render_watching_block([ev])
+    assert "| since " not in block
+    assert "100 Main St" in block
+
+
+def test_render_watching_keeps_since_when_no_scheduled_date():
+    """since tag retained when scheduled_date is None."""
+    ev = FeedEvent(
+        date=None,
+        address="100 Main St",
+        unit_number="A",
+        kind="open",
+        fact_text="Broken window | status: open",
+        state="open",
+        source="mason",
+        key="mason:100",
+        since="2026-10-12",
+        scheduled_date=None,
+    )
+    block = render_watching_block([ev])
+    assert "since 2026-10-12" in block
