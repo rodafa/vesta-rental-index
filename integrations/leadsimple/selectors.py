@@ -102,6 +102,7 @@ def get_portfolio_pipeline_data(
         return {
             "processes_by_category": {},
             "total_count": 0,
+            "unmatched_count": len(unmatched_ids),
             "_has_data": False,
             "_degraded": False,
         }
@@ -169,6 +170,7 @@ def get_portfolio_pipeline_data(
     return {
         "processes_by_category": by_category,
         "total_count": len(portfolio_processes),
+        "unmatched_count": len(unmatched_ids),
         "_has_data": bool(by_category),
         "_degraded": False,
     }

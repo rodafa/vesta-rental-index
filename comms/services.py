@@ -1778,7 +1778,7 @@ def build_portfolio_section(
     from comms.feed import (
         from_mason_fact, recommendation_event, from_process_fact,
         from_lease_fact, from_leasing_snapshots, build_feed,
-        compute_quiet_rollup,
+        compute_quiet_rollup, is_portfolio_quiet,
     )
 
     events = []
@@ -2375,6 +2375,8 @@ def generate_portfolio_notes(
     """
     global _portfolio_gen_started_at
 
+    from comms.feed import is_portfolio_quiet
+
     product_name = "monthly_owner_notes"
 
     # Enforce: never generate for inactive portfolios
@@ -2514,6 +2516,98 @@ def generate_portfolio_notes(
 
             if not section.get("financials"):
                 no_statement += 1
+
+            # Quiet template: skip Anthropic when nothing operational to report
+            # Guard: feed_events is always present from build_portfolio_section
+            # but may be absent in test mocks that predate this feature.
+            if "feed_events" in section and is_portfolio_quiet(
+                section["feed_events"],
+                section["watching_events"],
+                section["quiet_rollup"],
+                section["pipeline"],
+                section["mason_maintenance"],
+                section.get("mason_available", True),
+            ):
+                display_name = section.get("display_name", portfolio.name)
+                month_name = period_start.strftime("%B")
+                # Branch on property count (distinct addresses), same basis
+                # as get_portfolio_display_name: single address → street
+                # address, else "across your properties".
+                is_single_property = display_name != portfolio.name
+                if is_single_property:
+                    sentence = (
+                        f"{month_name} was quiet at {display_name} with no "
+                        "leasing changes, maintenance activity, or "
+                        "operational issues to report."
+                    )
+                else:
+                    sentence = (
+                        f"{month_name} was quiet across your properties with "
+                        "no leasing changes, maintenance activity, or "
+                        "operational issues to report."
+                    )
+
+                q_validation_flags = {"quiet_template": True}
+                if mason_unavailable:
+                    q_validation_flags["mason_unavailable"] = True
+                q_join_failures = (
+                    section.get("mason_maintenance", {}).get("join_failures", [])
+                )
+                if q_join_failures:
+                    q_validation_flags["mason_join_failures"] = q_join_failures
+
+                q_notes_html = _render_notes_html_from_text(sentence)
+
+                period_label = _format_period_label(
+                    period_type, period_start, period_end,
+                )
+                q_fin_context = {
+                    "ai_intro": "",
+                    "portfolio_sections": [{
+                        "portfolio_name": section.get(
+                            "portfolio_name", portfolio.name,
+                        ),
+                        "display_name": display_name,
+                        "unit_count": section.get("unit_count", 1),
+                        "units": section.get("units", []),
+                        "maintenance": section.get("mason_maintenance", {}),
+                        "categories": [],
+                        "quiet_rollup": {},
+                    }],
+                }
+                q_financials_html = _render_financials_html(q_fin_context)
+
+                logger.info(
+                    "comms_note_quiet_template",
+                    extra={
+                        "portfolio_id": portfolio.pk,
+                        "portfolio": portfolio.name,
+                        "period_start": str(period_start),
+                    },
+                )
+
+                if not dry_run:
+                    PortfolioMonthlyNote.objects.update_or_create(
+                        portfolio=portfolio,
+                        period_type=period_type,
+                        period_start=period_start,
+                        defaults={
+                            "period_end": period_end,
+                            "financials_html": q_financials_html,
+                            "notes_html": q_notes_html,
+                            "generated_note": sentence,
+                            "approved_generated_note": "",
+                            "structured_note": {
+                                "intro": sentence,
+                                "timeline": [],
+                                "still_open": [],
+                            },
+                            "status": "draft",
+                            "validation_flags": q_validation_flags,
+                        },
+                    )
+                generated += 1
+                continue
 
             # Owner-agnostic AI call (one per portfolio)
             user_prompt = _build_single_portfolio_prompt(section, period_start)

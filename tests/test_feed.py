@@ -26,6 +26,7 @@ from comms.feed import (
     _redact_vendor,
     _strip_corp_suffix,
     _redact_vendor_from_title,
+    is_portfolio_quiet,
 )
 
 
@@ -2025,3 +2026,80 @@ def test_render_watching_keeps_since_when_no_scheduled_date():
     )
     block = render_watching_block([ev])
     assert "since 2026-10-12" in block
+
+
+# ── is_portfolio_quiet ────────────────────────────────────────────────
+
+
+def _quiet_defaults():
+    """Return kwargs for a fully-quiet portfolio."""
+    return {
+        "feed_events": [],
+        "watching_events": [],
+        "quiet_rollup": {"remaining": 3, "suppress": False, "unresolved_events": []},
+        "pipeline_data": {"processes_by_category": {}, "unmatched_count": 0},
+        "mason_maintenance": {"completed": [], "open": [], "deferred": []},
+        "mason_available": True,
+    }
+
+
+def test_quiet_all_conditions_met():
+    assert is_portfolio_quiet(**_quiet_defaults()) is True
+
+
+def test_quiet_feed_events_breaks():
+    kw = _quiet_defaults()
+    kw["feed_events"] = [FeedEvent(
+        date="2026-11-10", address="1 A St", unit_number="",
+        kind="general", fact_text="Fix leak", state="done",
+        source="mason", key="m:1",
+    )]
+    assert is_portfolio_quiet(**kw) is False
+
+
+def test_quiet_watching_events_breaks():
+    kw = _quiet_defaults()
+    kw["watching_events"] = [FeedEvent(
+        date=None, address="1 A St", unit_number="",
+        kind="open", fact_text="Broken door", state="open",
+        source="mason", key="m:2", since="2026-10-01",
+    )]
+    assert is_portfolio_quiet(**kw) is False
+
+
+def test_quiet_unresolved_events_breaks():
+    kw = _quiet_defaults()
+    kw["quiet_rollup"] = {
+        "remaining": 0, "suppress": True,
+        "unresolved_events": [{"address": "X", "unit_number": "", "source": "mason", "kind": ""}],
+    }
+    assert is_portfolio_quiet(**kw) is False
+
+
+def test_quiet_eviction_breaks():
+    kw = _quiet_defaults()
+    kw["pipeline_data"] = {
+        "processes_by_category": {
+            "late_rent": [{"stage_name": "Eviction", "process_id": "p1"}],
+        },
+        "unmatched_count": 0,
+    }
+    assert is_portfolio_quiet(**kw) is False
+
+
+def test_quiet_open_wo_breaks():
+    kw = _quiet_defaults()
+    kw["mason_maintenance"] = {"completed": [], "open": [{"description": "leak"}], "deferred": []}
+    assert is_portfolio_quiet(**kw) is False
+
+
+def test_quiet_unmatched_breaks():
+    kw = _quiet_defaults()
+    kw["pipeline_data"] = {"processes_by_category": {}, "unmatched_count": 1}
+    assert is_portfolio_quiet(**kw) is False
+
+
+def test_quiet_mason_unavailable_breaks():
+    kw = _quiet_defaults()
+    kw["mason_available"] = False
+    assert is_portfolio_quiet(**kw) is False

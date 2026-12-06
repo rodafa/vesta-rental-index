@@ -1658,3 +1658,178 @@ class TestAssembleFinancialsFromStatement:
         assert "Alpha Portfolio" in result["missing_statements"]
         assert "Gamma Portfolio" in result["missing_statements"]
         assert result["duplicate_statements"] == []
+
+
+# ---------------------------------------------------------------------------
+# Quiet template tests
+# ---------------------------------------------------------------------------
+
+
+def _quiet_section(portfolio_name, display_name, *, unit_count=1, units=None,
+                   financials=None):
+    """Return a build_portfolio_section dict that is_portfolio_quiet accepts."""
+    if units is None:
+        units = [{"unit_id": 1, "address": display_name, "unit_number": ""}]
+    if financials is None:
+        financials = {
+            "total_income": 5000, "total_expenses": 1000,
+            "total_distribution": 4000, "ending_balance": 4000,
+            "statement_period": "May 2026",
+            "period_start": PERIOD_START, "period_end": PERIOD_END,
+        }
+    return {
+        "portfolio_name": portfolio_name,
+        "display_name": display_name,
+        "financials": financials,
+        "maintenance": {"_has_data": False, "open_count": 0, "closed_count": 0, "canceled_count": 0},
+        "mason_maintenance": {"completed": [], "open": [], "deferred": []},
+        "has_unattributed_costs": False,
+        "text_index": {},
+        "pipeline": {"processes_by_category": {}, "total_count": 0, "unmatched_count": 0, "_has_data": False, "_degraded": False},
+        "lease_facts": {"dated_events": [], "standing_situations": []},
+        "mason_available": True,
+        "feed_events": [],
+        "watching_events": [],
+        "unit_count": unit_count,
+        "units": units,
+        "quiet_rollup": {"remaining": unit_count, "suppress": False, "unresolved_events": []},
+    }
+
+
+class TestQuietTemplate:
+    """Quiet-template path: skip Anthropic, render fixed sentence."""
+
+    @patch("comms.services._call_anthropic")
+    @patch("comms.services.build_portfolio_section")
+    @patch("integrations.leadsimple.client.fetch_tasks", return_value=[])
+    @patch("integrations.leadsimple.client.fetch_processes", return_value=[])
+    def test_quiet_single_property_produces_template(
+        self, mock_fetch_proc, mock_fetch_tasks, mock_build, mock_ai, portfolios,
+    ):
+        p = portfolios[0]
+        # Single property: display_name != portfolio_name → "at {address}"
+        mock_build.return_value = _quiet_section(
+            p.name, "123 Main St", unit_count=1,
+        )
+
+        result = generate_portfolio_notes(
+            Portfolio.objects.filter(pk=p.pk), PERIOD_START, PERIOD_END,
+        )
+
+        mock_ai.assert_not_called()
+        assert result["generated"] == 1
+
+        note = PortfolioMonthlyNote.objects.get(portfolio=p, period_start=PERIOD_START)
+        assert note.generated_note == (
+            "May was quiet at 123 Main St with no leasing changes, "
+            "maintenance activity, or operational issues to report."
+        )
+        assert note.notes_html  # non-empty
+        assert note.structured_note == {
+            "intro": note.generated_note,
+            "timeline": [],
+            "still_open": [],
+        }
+        assert note.status == "draft"
+        assert note.validation_flags.get("quiet_template") is True
+
+    @patch("comms.services._call_anthropic")
+    @patch("comms.services.build_portfolio_section")
+    @patch("integrations.leadsimple.client.fetch_tasks", return_value=[])
+    @patch("integrations.leadsimple.client.fetch_processes", return_value=[])
+    def test_quiet_multi_property_wording(
+        self, mock_fetch_proc, mock_fetch_tasks, mock_build, mock_ai, portfolios,
+    ):
+        """Two distinct properties → "across your properties"."""
+        p = portfolios[0]
+        mock_build.return_value = _quiet_section(
+            p.name, p.name,  # display_name == portfolio_name → multi-property
+            unit_count=2,
+            units=[
+                {"unit_id": 1, "address": "100 Oak Ave", "unit_number": ""},
+                {"unit_id": 2, "address": "200 Elm Blvd", "unit_number": ""},
+            ],
+        )
+
+        generate_portfolio_notes(
+            Portfolio.objects.filter(pk=p.pk), PERIOD_START, PERIOD_END,
+        )
+
+        mock_ai.assert_not_called()
+        note = PortfolioMonthlyNote.objects.get(portfolio=p, period_start=PERIOD_START)
+        assert "across your properties" in note.generated_note
+        assert "at " not in note.generated_note
+
+    @patch("comms.services._call_anthropic")
+    @patch("comms.services.build_portfolio_section")
+    @patch("integrations.leadsimple.client.fetch_tasks", return_value=[])
+    @patch("integrations.leadsimple.client.fetch_processes", return_value=[])
+    def test_quiet_single_property_multiple_units(
+        self, mock_fetch_proc, mock_fetch_tasks, mock_build, mock_ai, portfolios,
+    ):
+        """One property with 3 units (triplex) → 'at {street address}'."""
+        p = portfolios[0]
+        mock_build.return_value = _quiet_section(
+            p.name, "500 Park Ln",  # single address → display_name is street
+            unit_count=3,
+            units=[
+                {"unit_id": 1, "address": "500 Park Ln", "unit_number": "A"},
+                {"unit_id": 2, "address": "500 Park Ln", "unit_number": "B"},
+                {"unit_id": 3, "address": "500 Park Ln", "unit_number": "C"},
+            ],
+        )
+
+        generate_portfolio_notes(
+            Portfolio.objects.filter(pk=p.pk), PERIOD_START, PERIOD_END,
+        )
+
+        mock_ai.assert_not_called()
+        note = PortfolioMonthlyNote.objects.get(portfolio=p, period_start=PERIOD_START)
+        assert "at 500 Park Ln" in note.generated_note
+        assert "across your properties" not in note.generated_note
+
+    @pytest.mark.parametrize("condition_name,override", [
+        ("feed_events", {"feed_events": [MagicMock()]}),
+        ("watching_events", {"watching_events": [MagicMock()]}),
+        ("unresolved_events", {"quiet_rollup": {"remaining": 0, "suppress": True, "unresolved_events": [{"address": "X"}]}}),
+        ("eviction", {"pipeline": {"processes_by_category": {"late_rent": [{"stage_name": "Eviction", "process_id": "p1"}]}, "unmatched_count": 0, "_has_data": True, "_degraded": False}}),
+        ("open_wo", {"mason_maintenance": {"completed": [], "open": [{"description": "leak"}], "deferred": []}}),
+        ("unmatched", {"pipeline": {"processes_by_category": {}, "unmatched_count": 1, "_has_data": False, "_degraded": False}}),
+        ("mason_unavailable", {"mason_available": False}),
+    ])
+    @patch("comms.services._call_anthropic")
+    @patch("comms.services.build_portfolio_section")
+    @patch("integrations.leadsimple.client.fetch_tasks", return_value=[])
+    @patch("integrations.leadsimple.client.fetch_processes", return_value=[])
+    def test_single_failing_condition_routes_to_model(
+        self, mock_fetch_proc, mock_fetch_tasks, mock_build, mock_ai,
+        portfolios, condition_name, override,
+    ):
+        p = portfolios[0]
+        section = _quiet_section(p.name, "123 Main St")
+        section.update(override)
+        mock_build.return_value = section
+        mock_ai.return_value = ({"intro": "AI note.", "process_summaries": {}}, None)
+
+        generate_portfolio_notes(
+            Portfolio.objects.filter(pk=p.pk), PERIOD_START, PERIOD_END,
+        )
+
+        mock_ai.assert_called_once()
+
+    @patch("comms.services._call_anthropic")
+    @patch("comms.services.build_portfolio_section")
+    @patch("integrations.leadsimple.client.fetch_tasks", return_value=[])
+    @patch("integrations.leadsimple.client.fetch_processes", return_value=[])
+    def test_quiet_note_stays_draft(
+        self, mock_fetch_proc, mock_fetch_tasks, mock_build, mock_ai, portfolios,
+    ):
+        p = portfolios[0]
+        mock_build.return_value = _quiet_section(p.name, "123 Main St")
+
+        generate_portfolio_notes(
+            Portfolio.objects.filter(pk=p.pk), PERIOD_START, PERIOD_END,
+        )
+
+        note = PortfolioMonthlyNote.objects.get(portfolio=p, period_start=PERIOD_START)
+        assert note.status == "draft"

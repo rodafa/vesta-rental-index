@@ -647,6 +647,41 @@ def compute_quiet_rollup(feed_events, watching_events, units_list):
     }
 
 
+def is_portfolio_quiet(feed_events, watching_events, quiet_rollup,
+                       pipeline_data, mason_maintenance, mason_available):
+    """
+    Return True only when a portfolio has genuinely nothing to report.
+
+    All seven conditions must hold:
+      1. Zero feed events
+      2. Zero watching events
+      3. Zero unresolved unit events (from compute_quiet_rollup)
+      4. No open/active eviction in the pipeline
+      5. No prior-month open work orders in mason_maintenance
+      6. Zero unmatched LeadSimple processes
+      7. Mason data was available (mason_available is True) — when Mason is
+         down, open WOs vanish from every source, creating a false-quiet
+    """
+    if feed_events:
+        return False
+    if watching_events:
+        return False
+    if quiet_rollup.get("unresolved_events"):
+        return False
+    # Eviction: late_rent process whose stage contains "evict"
+    for procs in (pipeline_data.get("processes_by_category") or {}).values():
+        for p in procs:
+            if "evict" in (p.get("stage_name") or "").lower():
+                return False
+    if mason_maintenance.get("open"):
+        return False
+    if (pipeline_data.get("unmatched_count") or 0) > 0:
+        return False
+    if not mason_available:
+        return False
+    return True
+
+
 # ---------------------------------------------------------------------------
 # Maintenance text index (pure — no Django imports)
 # ---------------------------------------------------------------------------
