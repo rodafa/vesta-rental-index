@@ -19,6 +19,7 @@
   function hasValidationWarnings(n) {
     var f = n.validation_flags || {};
     return !!(
+      f.rejected ||
       (f.dollar_mismatches && f.dollar_mismatches.length) ||
       f.over_length ||
       f.mason_unavailable ||
@@ -28,6 +29,8 @@
   }
   function validationWarningLines(n) {
     var f = n.validation_flags || {}, lines = [];
+    if (f.rejected)
+      lines.push('\ud83d\udeab Rejected: ' + f.rejected + ' \u2014 regenerate this note');
     if (f.dollar_mismatches && f.dollar_mismatches.length)
       lines.push('\u26a0 Dollar mismatch: ' + f.dollar_mismatches.join(', '));
     if (f.over_length)
@@ -537,7 +540,12 @@
 
   $('approve-all-btn').addEventListener('click', function () {
     VestaAPI.post('/reports/portfolio-notes/approve-all?month=' + monthParam(periodStart), {})
-      .then(function (r) { toast((r.approved || 0) + ' note(s) approved.', 'ok'); return loadAll(); })
+      .then(function (r) {
+        var msg = (r.approved || 0) + ' note(s) approved.';
+        if (r.rejected_skipped) msg += ' ' + r.rejected_skipped + ' skipped (rejected).';
+        toast(msg, 'ok');
+        return loadAll();
+      })
       .catch(function (e) { toast('Approve all failed: ' + e.message, 'warn'); });
   });
 

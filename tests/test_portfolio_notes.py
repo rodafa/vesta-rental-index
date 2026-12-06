@@ -372,7 +372,7 @@ class TestGeneratePortfolioNotes:
             "maintenance": {"_has_data": False, "open_count": 0, "closed_count": 0, "canceled_count": 0},
             "pipeline": {"_has_data": False, "processes_by_category": {}},
         }
-        mock_ai.return_value = {"intro": "Test intro.", "process_summaries": {}}
+        mock_ai.return_value = ({"intro": "Test intro.", "process_summaries": {}}, None)
 
         result = generate_portfolio_notes(
             Portfolio.objects.filter(pk=portfolios[0].pk),
@@ -406,7 +406,7 @@ class TestGeneratePortfolioNotes:
             "maintenance": {"_has_data": False},
             "pipeline": {"_has_data": False, "processes_by_category": {}},
         }
-        mock_ai.return_value = {"intro": "New intro.", "process_summaries": {}}
+        mock_ai.return_value = ({"intro": "New intro.", "process_summaries": {}}, None)
 
         result = generate_portfolio_notes(
             Portfolio.objects.filter(pk=p.pk),
@@ -463,7 +463,7 @@ class TestGeneratePortfolioNotes:
             "maintenance": {"_has_data": False},
             "pipeline": {"_has_data": False, "processes_by_category": {}},
         }
-        mock_ai.return_value = {"intro": "New intro.", "process_summaries": {}}
+        mock_ai.return_value = ({"intro": "New intro.", "process_summaries": {}}, None)
 
         generate_portfolio_notes(
             Portfolio.objects.filter(pk=p.pk),
@@ -508,7 +508,7 @@ class TestGeneratePortfolioNotes:
             "maintenance": {"_has_data": False},
             "pipeline": {"_has_data": False, "processes_by_category": {}},
         }
-        mock_ai.return_value = {"intro": "New Alpha.", "process_summaries": {}}
+        mock_ai.return_value = ({"intro": "New Alpha.", "process_summaries": {}}, None)
 
         # Generate ONLY for p1
         with patch("comms.services.logger") as mock_logger:
@@ -547,7 +547,7 @@ class TestGeneratePortfolioNotes:
             "maintenance": {"_has_data": False, "open_count": 0, "closed_count": 0, "canceled_count": 0},
             "pipeline": {"_has_data": False, "processes_by_category": {}},
         }
-        mock_ai.return_value = {"intro": "Test intro.", "process_summaries": {}}
+        mock_ai.return_value = ({"intro": "Test intro.", "process_summaries": {}}, None)
 
         # Generate for all 3 portfolios
         generate_portfolio_notes(
@@ -560,6 +560,170 @@ class TestGeneratePortfolioNotes:
         assert mock_fetch_tasks.call_count == 1
         # build_portfolio_section called 3 times (once per portfolio)
         assert mock_build.call_count == 3
+
+
+# ---------------------------------------------------------------------------
+# Output gate tests
+# ---------------------------------------------------------------------------
+
+
+class TestOutputGate:
+    """Gate in _call_anthropic rejects invalid/truncated/meta-language responses."""
+
+    _SECTION = {
+        "portfolio_name": "Test",
+        "display_name": "Test",
+        "financials": {"total_income": 5000, "period_start": PERIOD_START, "period_end": PERIOD_END},
+        "maintenance": {"_has_data": False},
+        "mason_maintenance": {},
+        "pipeline": {"_has_data": False, "processes_by_category": {}},
+        "unit_count": 1,
+        "units": [{"address": "100 Main St", "unit_number": "", "property_id": 1, "is_multi_unit": False}],
+    }
+
+    def _mock_response(self, text, stop_reason="end_turn"):
+        resp = MagicMock()
+        resp.stop_reason = stop_reason
+        content_block = MagicMock()
+        content_block.text = text
+        resp.content = [content_block]
+        return resp
+
+    @patch("comms.services.build_portfolio_section")
+    @patch("integrations.leadsimple.client.fetch_tasks", return_value=[])
+    @patch("integrations.leadsimple.client.fetch_processes", return_value=[])
+    def test_gate_rejects_invalid_json(
+        self, mock_fp, mock_ft, mock_build, portfolios,
+    ):
+        """Non-JSON model output: note saved with empty content, rejected flag."""
+        mock_build.return_value = dict(self._SECTION)
+        p = portfolios[0]
+
+        fake_resp = self._mock_response("This is not JSON at all.")
+        with patch("anthropic.Anthropic") as MockClient:
+            MockClient.return_value.messages.create.return_value = fake_resp
+            result = generate_portfolio_notes(
+                Portfolio.objects.filter(pk=p.pk), PERIOD_START, PERIOD_END,
+            )
+
+        assert result["generated"] == 1
+        note = PortfolioMonthlyNote.objects.get(portfolio=p, period_start=PERIOD_START)
+        assert note.generated_note == ""
+        assert note.notes_html == ""
+        assert note.validation_flags["rejected"] == "invalid_json"
+
+    @patch("comms.services.build_portfolio_section")
+    @patch("integrations.leadsimple.client.fetch_tasks", return_value=[])
+    @patch("integrations.leadsimple.client.fetch_processes", return_value=[])
+    def test_gate_retries_on_truncation_then_succeeds(
+        self, mock_fp, mock_ft, mock_build, portfolios,
+    ):
+        """First call truncated, retry succeeds — note has content."""
+        mock_build.return_value = dict(self._SECTION)
+        p = portfolios[0]
+
+        truncated = self._mock_response('{"intro": "partial...', stop_reason="max_tokens")
+        good = self._mock_response('{"intro": "All good.", "process_summaries": {}}')
+
+        with patch("anthropic.Anthropic") as MockClient:
+            MockClient.return_value.messages.create.side_effect = [truncated, good]
+            result = generate_portfolio_notes(
+                Portfolio.objects.filter(pk=p.pk), PERIOD_START, PERIOD_END,
+            )
+
+        assert result["generated"] == 1
+        note = PortfolioMonthlyNote.objects.get(portfolio=p, period_start=PERIOD_START)
+        assert "All good" in note.generated_note
+        assert "rejected" not in note.validation_flags
+
+    @patch("comms.services.build_portfolio_section")
+    @patch("integrations.leadsimple.client.fetch_tasks", return_value=[])
+    @patch("integrations.leadsimple.client.fetch_processes", return_value=[])
+    def test_gate_rejects_double_truncation(
+        self, mock_fp, mock_ft, mock_build, portfolios,
+    ):
+        """Both calls truncated — note saved empty with rejected=truncated."""
+        mock_build.return_value = dict(self._SECTION)
+        p = portfolios[0]
+
+        trunc1 = self._mock_response('{"intro": "cut off...', stop_reason="max_tokens")
+        trunc2 = self._mock_response('{"intro": "still cut...', stop_reason="max_tokens")
+
+        with patch("anthropic.Anthropic") as MockClient:
+            MockClient.return_value.messages.create.side_effect = [trunc1, trunc2]
+            result = generate_portfolio_notes(
+                Portfolio.objects.filter(pk=p.pk), PERIOD_START, PERIOD_END,
+            )
+
+        assert result["generated"] == 1
+        note = PortfolioMonthlyNote.objects.get(portfolio=p, period_start=PERIOD_START)
+        assert note.generated_note == ""
+        assert note.validation_flags["rejected"] == "truncated"
+
+    @patch("comms.services.build_portfolio_section")
+    @patch("integrations.leadsimple.client.fetch_tasks", return_value=[])
+    @patch("integrations.leadsimple.client.fetch_processes", return_value=[])
+    def test_gate_rejects_meta_language(
+        self, mock_fp, mock_ft, mock_build, portfolios,
+    ):
+        """Valid JSON but contains meta-language — rejected."""
+        mock_build.return_value = dict(self._SECTION)
+        p = portfolios[0]
+
+        meta_text = '{"intro": "I need the Feed and Watching blocks to render this."}'
+        fake_resp = self._mock_response(meta_text)
+
+        with patch("anthropic.Anthropic") as MockClient:
+            MockClient.return_value.messages.create.return_value = fake_resp
+            result = generate_portfolio_notes(
+                Portfolio.objects.filter(pk=p.pk), PERIOD_START, PERIOD_END,
+            )
+
+        assert result["generated"] == 1
+        note = PortfolioMonthlyNote.objects.get(portfolio=p, period_start=PERIOD_START)
+        assert note.generated_note == ""
+        assert note.validation_flags["rejected"] == "meta_language"
+
+    def test_approve_refuses_rejected_note(self, client, admin_user, portfolios):
+        """POST approve on a rejected note returns 400."""
+        p = portfolios[0]
+        note = PortfolioMonthlyNote.objects.create(
+            portfolio=p, period_type="monthly",
+            period_start=PERIOD_START, period_end=PERIOD_END,
+            generated_note="", status="draft",
+            validation_flags={"rejected": "invalid_json"},
+        )
+        client.force_login(admin_user)
+        resp = client.post(f"/api/reports/portfolio-notes/{note.pk}/approve")
+        assert resp.status_code == 400
+        note.refresh_from_db()
+        assert note.status == "draft"
+
+    def test_approve_all_skips_rejected(self, client, admin_user, portfolios):
+        """approve-all skips rejected notes and reports the count."""
+        p1, p2, _ = portfolios
+        PortfolioMonthlyNote.objects.create(
+            portfolio=p1, period_type="monthly",
+            period_start=PERIOD_START, period_end=PERIOD_END,
+            generated_note="Good note.", status="draft",
+            validation_flags={},
+        )
+        PortfolioMonthlyNote.objects.create(
+            portfolio=p2, period_type="monthly",
+            period_start=PERIOD_START, period_end=PERIOD_END,
+            generated_note="", status="draft",
+            validation_flags={"rejected": "meta_language"},
+        )
+        client.force_login(admin_user)
+        resp = client.post("/api/reports/portfolio-notes/approve-all?month=2026-05")
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["approved"] == 1
+        assert data["rejected_skipped"] == 1
+
+        # The rejected note is still draft
+        rejected_note = PortfolioMonthlyNote.objects.get(portfolio=p2, period_start=PERIOD_START)
+        assert rejected_note.status == "draft"
 
 
 # ---------------------------------------------------------------------------
@@ -1074,7 +1238,7 @@ class TestIsActiveFiltering:
             "maintenance": {"_has_data": False},
             "pipeline": {"_has_data": False, "processes_by_category": {}},
         }
-        mock_ai.return_value = {"intro": "Test.", "process_summaries": {}}
+        mock_ai.return_value = ({"intro": "Test.", "process_summaries": {}}, None)
 
         # Pass ALL portfolios including the inactive one
         all_pks = [p.pk for p in portfolios] + [inactive_portfolio.pk]

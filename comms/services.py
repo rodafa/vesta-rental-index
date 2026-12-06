@@ -622,22 +622,35 @@ def _format_period_label(period_type, period_start, period_end):
     )
 
 
-def _call_anthropic(voice_guide_text, user_prompt):
+def _call_anthropic(voice_guide_text, user_prompt, _retry=False):
     """
     Call the Anthropic API with a voice guide and user prompt.
 
-    Returns parsed JSON dict from the model response.
+    Returns (parsed_dict, None) on success, or (None, rejection_reason) on
+    failure.  On stop_reason=="max_tokens" the call is retried once; the
+    retry runs ALL gate checks (JSON, required keys, meta-language).
     """
     model = getattr(settings, "ANTHROPIC_MODEL", "claude-sonnet-4-6")
 
     client = anthropic.Anthropic()
     response = client.messages.create(
         model=model,
-        max_tokens=2000,
+        max_tokens=4000,
         temperature=0.3,
         system=f"You are a property management communications assistant.\n\n{voice_guide_text}",
         messages=[{"role": "user", "content": user_prompt}],
     )
+
+    # Truncation: retry once, then reject
+    if response.stop_reason == "max_tokens":
+        if not _retry:
+            logger.warning(
+                "comms_anthropic_truncated_retrying",
+                extra={"stop_reason": response.stop_reason},
+            )
+            return _call_anthropic(voice_guide_text, user_prompt, _retry=True)
+        logger.warning("comms_anthropic_rejected", extra={"reason": "truncated"})
+        return (None, "truncated")
 
     raw_text = response.content[0].text.strip()
 
@@ -647,14 +660,29 @@ def _call_anthropic(voice_guide_text, user_prompt):
         lines = [l for l in lines if not l.strip().startswith("```")]
         raw_text = "\n".join(lines).strip()
 
+    # Gate: meta-language check (on raw text before JSON parse)
+    meta_hit = _check_meta_language(raw_text)
+    if meta_hit:
+        logger.warning("comms_anthropic_rejected", extra={"reason": "meta_language"})
+        return (None, "meta_language")
+
+    # Gate: valid JSON
     try:
-        return json.loads(raw_text)
+        parsed = json.loads(raw_text)
     except json.JSONDecodeError:
         logger.error(
             "comms_anthropic_json_parse_error",
             extra={"raw_text": raw_text[:500]},
         )
-        return {"intro": raw_text[:300]}
+        logger.warning("comms_anthropic_rejected", extra={"reason": "invalid_json"})
+        return (None, "invalid_json")
+
+    # Gate: required keys
+    if "intro" not in parsed:
+        logger.warning("comms_anthropic_rejected", extra={"reason": "invalid_json"})
+        return (None, "invalid_json")
+
+    return (parsed, None)
 
 
 # ---------------------------------------------------------------------------
@@ -1108,6 +1136,29 @@ _BANNED_PHRASE_RES = [
     re.compile(r"\b" + re.escape(phrase) + r"\b", re.IGNORECASE)
     for phrase in _BANNED_PHRASES
 ]
+
+_META_LANGUAGE_PHRASES = [
+    "Feed block", "Watching block", "blocks provided", "process IDs",
+    "status_line", "activity_band", "surfaced_fragments",
+    "I need to", "I need the", "Could you provide", "I have no",
+    "as instructed", "the prompt", "the rules",
+]
+
+_META_LANGUAGE_RES = [
+    re.compile(r"\b" + re.escape(phrase) + r"\b", re.IGNORECASE)
+    for phrase in _META_LANGUAGE_PHRASES
+]
+
+
+def _check_meta_language(raw_text):
+    """Scan raw model output for meta-language that indicates a broken response.
+
+    Returns the first matched phrase (lowercase), or None if clean.
+    """
+    for phrase, pattern in zip(_META_LANGUAGE_PHRASES, _META_LANGUAGE_RES):
+        if pattern.search(raw_text):
+            return phrase.lower()
+    return None
 
 
 def _check_internal_language(ai_result):
@@ -1844,7 +1895,9 @@ def generate_drafts(
             user_prompt = prompt_builder(
                 data, data["owner_first_name"], period_start, period_end
             )
-            ai_result = _call_anthropic(voice_guide.instructions, user_prompt)
+            ai_result, _rejection = _call_anthropic(voice_guide.instructions, user_prompt)
+            if ai_result is None:
+                ai_result = {"intro": ""}
 
             # Render template
             period_label = _format_period_label(
@@ -2107,7 +2160,9 @@ def generate_monthly_notes(
             user_prompt = _build_monthly_prompt(
                 data, owner_first_name, period_start, period_end
             )
-            ai_result = _call_anthropic(voice_guide.instructions, user_prompt)
+            ai_result, _rejection = _call_anthropic(voice_guide.instructions, user_prompt)
+            if ai_result is None:
+                ai_result = {"intro": ""}
 
             # Render HTML fragments for SendGrid dynamic template
             period_label = _format_period_label(
@@ -2462,10 +2517,68 @@ def generate_portfolio_notes(
 
             # Owner-agnostic AI call (one per portfolio)
             user_prompt = _build_single_portfolio_prompt(section, period_start)
-            ai_result = _call_anthropic(voice_guide.instructions, user_prompt)
+            ai_result, rejection_reason = _call_anthropic(
+                voice_guide.instructions, user_prompt,
+            )
 
             # Validation flags
             validation_flags = {}
+
+            # --- Output gate: rejected responses get an empty note row ---
+            if rejection_reason:
+                validation_flags["rejected"] = rejection_reason
+                logger.warning(
+                    "comms_note_rejected",
+                    extra={
+                        "portfolio_id": portfolio.pk,
+                        "portfolio": portfolio.name,
+                        "period_start": str(period_start),
+                        "reason": rejection_reason,
+                    },
+                )
+
+                # Build financials_html even on rejection (statement data is valid)
+                period_label = _format_period_label(period_type, period_start, period_end)
+                fin_context = {
+                    "ai_intro": "",
+                    "portfolio_sections": [{
+                        "portfolio_name": section.get("portfolio_name", portfolio.name),
+                        "display_name": section.get("display_name", portfolio.name),
+                        "unit_count": section.get("unit_count", 1),
+                        "units": section.get("units", []),
+                        "maintenance": section.get("mason_maintenance", {}),
+                        "categories": [],
+                        "quiet_rollup": {},
+                    }],
+                }
+                financials_html = _render_financials_html(fin_context)
+
+                # Mason/join flags still worth recording on rejected notes
+                if mason_unavailable:
+                    validation_flags["mason_unavailable"] = True
+                join_failures = (
+                    section.get("mason_maintenance", {}).get("join_failures", [])
+                )
+                if join_failures:
+                    validation_flags["mason_join_failures"] = join_failures
+
+                if not dry_run:
+                    PortfolioMonthlyNote.objects.update_or_create(
+                        portfolio=portfolio,
+                        period_type=period_type,
+                        period_start=period_start,
+                        defaults={
+                            "period_end": period_end,
+                            "financials_html": financials_html,
+                            "notes_html": "",
+                            "generated_note": "",
+                            "approved_generated_note": "",
+                            "status": "draft",
+                            "validation_flags": validation_flags,
+                        },
+                    )
+                generated += 1
+                continue
 
             # Dollar validation
             cost_facts = section.get("mason_maintenance", {}).get("cost_facts", {})
@@ -2772,7 +2885,9 @@ def generate_portfolio_maintenance_notes(
                 data, portfolio.name, period_start, period_end,
                 name_re=name_re, send_date=send_date,
             )
-            ai_result = _call_anthropic(voice_guide.instructions, user_prompt)
+            ai_result, _rejection = _call_anthropic(voice_guide.instructions, user_prompt)
+            if ai_result is None:
+                ai_result = {"intro": ""}
 
             # Attach AI summaries to work-order dicts for template rendering
             summaries = ai_result.get("wo_summaries", {})

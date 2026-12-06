@@ -1063,7 +1063,9 @@ def generate_portfolio_leasing_note(
 
     # --- Anthropic call ---
     voice_guide = _get_or_create_voice_guide("leasing")
-    ai_result = _call_anthropic(voice_guide.instructions, user_prompt)
+    ai_result, _rejection = _call_anthropic(voice_guide.instructions, user_prompt)
+    if ai_result is None:
+        ai_result = {"intro": ""}
 
     # Strip sentences containing banned phrases from AI output
     if ai_result.get("intro"):

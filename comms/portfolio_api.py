@@ -279,6 +279,12 @@ def approve_portfolio_note(request, note_id):
     except PortfolioMonthlyNote.DoesNotExist:
         return JsonResponse({"error": "Not found"}, status=404)
 
+    if (note.validation_flags or {}).get("rejected"):
+        return JsonResponse(
+            {"error": "Cannot approve a rejected note — regenerate first."},
+            status=400,
+        )
+
     note.status = "approved"
     note.save(update_fields=["status", "updated_at"])
 
@@ -422,16 +428,20 @@ def approve_all_portfolio_notes(request):
         status="draft",
     )
 
-    # Snapshot approved_generated_note for each
+    # Snapshot approved_generated_note for each; skip rejected notes
     count = 0
+    rejected_skipped = 0
     for note in notes:
+        if (note.validation_flags or {}).get("rejected"):
+            rejected_skipped += 1
+            continue
         if not note.approved_generated_note:
             note.approved_generated_note = note.generated_note
         note.status = "approved"
         note.save(update_fields=["status", "approved_generated_note", "updated_at"])
         count += 1
 
-    return JsonResponse({"approved": count})
+    return JsonResponse({"approved": count, "rejected_skipped": rejected_skipped})
 
 
 @require_POST
