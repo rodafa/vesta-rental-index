@@ -1594,6 +1594,28 @@ class TestManualUnitAliases:
         assert len(matched) == 1
         assert matched[0][1] == unit_huffman_top
 
+    def test_hillside_unit_a_alias_resolves(self, unit_hillside_upper):
+        lookup = build_unit_lookup(Unit.objects.filter(pk=unit_hillside_upper.pk))
+        proc = _make_process(
+            "alias-hillside-002", "98e21401-58d3-4a6a-b6b0-f22dd11dc831",
+            "Issues", "Open", "working", "2026-05-01T10:00:00Z", None,
+            "240 Hillside Street", "Unit A",
+        )
+        matched = match_to_units([proc], lookup)
+        assert len(matched) == 1
+        assert matched[0][1] == unit_hillside_upper
+
+    def test_huffman_unit_a_alias_resolves(self, unit_huffman_top):
+        lookup = build_unit_lookup(Unit.objects.filter(pk=unit_huffman_top.pk))
+        proc = _make_process(
+            "alias-huffman-002", "98e21401-58d3-4a6a-b6b0-f22dd11dc831",
+            "Issues", "Open", "working", "2026-05-01T10:00:00Z", None,
+            "34 Huffman Road", "Unit A",
+        )
+        matched = match_to_units([proc], lookup)
+        assert len(matched) == 1
+        assert matched[0][1] == unit_huffman_top
+
     def test_reems_creek_alias_resolves(self, unit_reems_3):
         lookup = build_unit_lookup(Unit.objects.filter(pk=unit_reems_3.pk))
         proc = _make_process(

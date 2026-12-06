@@ -120,7 +120,9 @@ def _strip_street_number_prefix(raw_unit, address):
 _MANUAL_UNIT_ALIASES = {
     # (normalized process addr, normalized process unit) -> core lookup key
     ("240 hillside st", "toplevelunit"): ("240 hillside st", "aupperlevelunit"),
+    ("240 hillside st", "a"): ("240 hillside st", "aupperlevelunit"),
     ("34 huffman rd", "toplevelunit"): ("34 huffman rd", "atoplevelunit"),
+    ("34 huffman rd", "a"): ("34 huffman rd", "atoplevelunit"),
     ("130 reems creek rd", "3"): ("130 reems creek rd - 3", ""),
 }
 
