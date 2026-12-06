@@ -478,6 +478,65 @@ class TestGeneratePortfolioNotes:
     @patch("comms.services.build_portfolio_section")
     @patch("integrations.leadsimple.client.fetch_tasks", return_value=[])
     @patch("integrations.leadsimple.client.fetch_processes", return_value=[])
+    def test_scoped_clear_leaves_other_drafts(
+        self, mock_fetch_proc, mock_fetch_tasks, mock_build, mock_ai, portfolios,
+    ):
+        """Generating for one portfolio does NOT delete another portfolio's draft."""
+        p1, p2, p3 = portfolios
+
+        # Pre-existing drafts for p1 and p2
+        PortfolioMonthlyNote.objects.create(
+            portfolio=p1, period_type="monthly",
+            period_start=PERIOD_START, period_end=PERIOD_END,
+            generated_note="Alpha draft.", status="draft",
+        )
+        PortfolioMonthlyNote.objects.create(
+            portfolio=p2, period_type="monthly",
+            period_start=PERIOD_START, period_end=PERIOD_END,
+            generated_note="Beta draft.", status="draft",
+        )
+        # Approved row for p3 (should appear in log only when p3 is in queryset)
+        PortfolioMonthlyNote.objects.create(
+            portfolio=p3, period_type="monthly",
+            period_start=PERIOD_START, period_end=PERIOD_END,
+            generated_note="Gamma approved.", status="approved",
+        )
+
+        mock_build.return_value = {
+            "portfolio_name": p1.name,
+            "financials": {"total_income": 5000, "period_start": PERIOD_START, "period_end": PERIOD_END},
+            "maintenance": {"_has_data": False},
+            "pipeline": {"_has_data": False, "processes_by_category": {}},
+        }
+        mock_ai.return_value = {"intro": "New Alpha.", "process_summaries": {}}
+
+        # Generate ONLY for p1
+        with patch("comms.services.logger") as mock_logger:
+            generate_portfolio_notes(
+                Portfolio.objects.filter(pk=p1.pk),
+                PERIOD_START, PERIOD_END,
+            )
+
+        # p1 draft was replaced
+        p1_note = PortfolioMonthlyNote.objects.get(portfolio=p1, period_start=PERIOD_START)
+        assert "New Alpha" in p1_note.generated_note
+
+        # p2 draft is UNTOUCHED
+        p2_note = PortfolioMonthlyNote.objects.get(portfolio=p2, period_start=PERIOD_START)
+        assert p2_note.generated_note == "Beta draft."
+        assert p2_note.status == "draft"
+
+        # Approved-row log should NOT have fired (p3 is outside the queryset)
+        approved_calls = [
+            c for c in mock_logger.warning.call_args_list
+            if c[0][0] == "comms_portfolio_gen_approved_exist"
+        ]
+        assert len(approved_calls) == 0
+
+    @patch("comms.services._call_anthropic")
+    @patch("comms.services.build_portfolio_section")
+    @patch("integrations.leadsimple.client.fetch_tasks", return_value=[])
+    @patch("integrations.leadsimple.client.fetch_processes", return_value=[])
     def test_fetches_processes_and_tasks_once(
         self, mock_fetch_proc, mock_fetch_tasks, mock_build, mock_ai, portfolios,
     ):

@@ -2329,6 +2329,7 @@ def generate_portfolio_notes(
 
     # Log any existing approved rows that will be preserved
     existing_approved = PortfolioMonthlyNote.objects.filter(
+        portfolio__in=portfolio_queryset,
         period_type=period_type,
         period_start=period_start,
         status="approved",
@@ -2344,6 +2345,7 @@ def generate_portfolio_notes(
 
     if not dry_run:
         deleted_count = PortfolioMonthlyNote.objects.filter(
+            portfolio__in=portfolio_queryset,
             period_type=period_type,
             period_start=period_start,
             status="draft",
