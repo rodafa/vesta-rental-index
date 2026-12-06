@@ -87,6 +87,8 @@ _ABBREVIATIONS = {
     "apartment": "apt",
     "suite": "ste",
     "unit": "unit",
+    "way": "way",
+    "wy": "way",
 }
 
 

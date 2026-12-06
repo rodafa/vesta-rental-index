@@ -93,8 +93,28 @@ PROCESS_TYPE_MAP = {
 # ---------------------------------------------------------------------------
 
 _UNIT_PREFIX_RE = re.compile(
-    r"^(?:unit|apt|apartment|suite|ste|#)\s*", re.IGNORECASE
+    r"^(?:unit|apt|apartment|suite|ste|lot|#)\s*", re.IGNORECASE
 )
+
+_STREET_NUM_PREFIX_RE = re.compile(r"^(\d+)\s+-\s+(.+)$")
+
+
+def _strip_street_number_prefix(raw_unit, address):
+    """Strip leading street-number prefix from unit number when it matches the address.
+
+    "245 - 8" → "8" only when the address starts with "245".
+    """
+    if not raw_unit or not address:
+        return raw_unit
+    m = _STREET_NUM_PREFIX_RE.match(raw_unit.strip())
+    if not m:
+        return raw_unit
+    parts = address.strip().split()
+    if not parts or not parts[0][:1].isdigit():
+        return raw_unit
+    if m.group(1) == parts[0]:
+        return m.group(2)
+    return raw_unit
 
 
 def normalize_unit_number(raw):
@@ -506,7 +526,8 @@ def match_to_units(processes, unit_lookup):
             continue
 
         norm_addr = normalize_address(address)
-        norm_unit = normalize_unit_number(raw_unit_number)
+        raw_unit_cleaned = _strip_street_number_prefix(raw_unit_number, address)
+        norm_unit = normalize_unit_number(raw_unit_cleaned)
 
         unit = unit_lookup.get((norm_addr, norm_unit))
 

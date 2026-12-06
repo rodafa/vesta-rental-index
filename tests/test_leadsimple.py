@@ -16,6 +16,7 @@ from integrations.leadsimple.services import (
     PROCESS_TYPE_MAP,
     ET,
     _parse_dt_et,
+    _strip_street_number_prefix,
     build_owner_data,
     build_unit_lookup,
     classify_processes,
@@ -25,6 +26,7 @@ from integrations.leadsimple.services import (
     normalize_unit_number,
 )
 from integrations.leadsimple.selectors import get_owner_pipeline_data
+from integrations.utils import normalize_address as normalize_addr_utils
 
 
 # ---------------------------------------------------------------------------
@@ -228,6 +230,9 @@ class TestNormalizeUnitNumber:
 
     def test_none(self):
         assert normalize_unit_number(None) == ""
+
+    def test_lot_prefix(self):
+        assert normalize_unit_number("Lot 7") == "7"
 
     def test_full_address_as_unit(self):
         """LeadSimple sometimes puts the full address in unit_number."""
@@ -1464,3 +1469,35 @@ class TestMilestoneGates:
         )
         result = apply_milestone_gates([proc])
         assert len(result) == 1
+
+
+# ---------------------------------------------------------------------------
+# Tests: normalize_address abbreviation "wy" → "way"
+# ---------------------------------------------------------------------------
+
+
+class TestNormalizeAddressAbbreviations:
+    def test_wy_normalizes_to_way(self):
+        assert normalize_addr_utils("13 Rolos Wy") == normalize_addr_utils("13 Rolos Way")
+
+
+# ---------------------------------------------------------------------------
+# Tests: _strip_street_number_prefix
+# ---------------------------------------------------------------------------
+
+
+class TestStripStreetNumberPrefix:
+    def test_matching_street_number_stripped(self):
+        assert _strip_street_number_prefix("245 - 8", "245 Weaverville Highway") == "8"
+
+    def test_different_street_number_not_stripped(self):
+        assert _strip_street_number_prefix("245 - 8", "100 Main St") == "245 - 8"
+
+    def test_no_prefix_pattern_unchanged(self):
+        assert _strip_street_number_prefix("8", "245 Weaverville Highway") == "8"
+
+    def test_none_unit_unchanged(self):
+        assert _strip_street_number_prefix(None, "245 Weaverville Highway") is None
+
+    def test_empty_unit_unchanged(self):
+        assert _strip_street_number_prefix("", "245 Weaverville Highway") == ""
