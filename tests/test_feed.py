@@ -2037,9 +2037,10 @@ def _quiet_defaults():
         "feed_events": [],
         "watching_events": [],
         "quiet_rollup": {"remaining": 3, "suppress": False, "unresolved_events": []},
-        "pipeline_data": {"processes_by_category": {}, "unmatched_count": 0},
+        "pipeline_data": {"processes_by_category": {}},
         "mason_maintenance": {"completed": [], "open": [], "deferred": []},
         "mason_available": True,
+        "orphaned_blocking_count": 0,
     }
 
 
@@ -2082,7 +2083,6 @@ def test_quiet_eviction_breaks():
         "processes_by_category": {
             "late_rent": [{"stage_name": "Eviction", "process_id": "p1"}],
         },
-        "unmatched_count": 0,
     }
     assert is_portfolio_quiet(**kw) is False
 
@@ -2093,9 +2093,9 @@ def test_quiet_open_wo_breaks():
     assert is_portfolio_quiet(**kw) is False
 
 
-def test_quiet_unmatched_breaks():
+def test_quiet_orphaned_blocking_breaks():
     kw = _quiet_defaults()
-    kw["pipeline_data"] = {"processes_by_category": {}, "unmatched_count": 1}
+    kw["orphaned_blocking_count"] = 1
     assert is_portfolio_quiet(**kw) is False
 
 

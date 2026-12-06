@@ -2353,6 +2353,81 @@ def _build_single_portfolio_generated_note(ai_result, section):
     return "\n\n".join(parts)
 
 
+# Categories whose orphaned processes block the quiet template.
+# Orphaned = reportable in the window but matched to NO unit in the account.
+ORPHAN_BLOCKING_CATEGORIES = frozenset({
+    "late_rent", "move_out", "moved_out_still_paying",
+    "issues", "offboarding",
+})
+
+
+def _compute_orphaned_blocking_count(
+    all_processes, period_start, period_end, tasks_index,
+):
+    """
+    Count orphaned LeadSimple processes in blocking categories, account-wide.
+
+    Orphaned = reportable in the window, but matched to no unit anywhere in
+    the system (including processes with no linked property at all).
+
+    Computed once per generation run; the count is shared across all
+    portfolios so that a truly orphaned blocking process prevents quiet
+    templates globally.
+    """
+    from integrations.leadsimple.services import (
+        classify_processes, filter_for_monthly,
+        filter_excluded_stages, apply_milestone_gates,
+        match_to_units, build_unit_lookup,
+    )
+    from core.models import Unit
+
+    classified = classify_processes(all_processes)
+    monthly = filter_for_monthly(
+        classified, period_start, period_end, tasks_index=tasks_index,
+    )
+    monthly = filter_excluded_stages(monthly)
+    monthly = apply_milestone_gates(monthly)
+
+    # No-property processes are skipped by match_to_units — count them here
+    no_property = [p for p in monthly if not (p.get("properties") or [])]
+
+    account_lookup = build_unit_lookup(
+        Unit.objects.filter(is_active=True).select_related("property"),
+    )
+    account_matched = match_to_units(monthly, account_lookup)
+    unmatched = [proc for proc, unit in account_matched if unit is None]
+
+    orphans = unmatched + no_property
+
+    blocking = [
+        p for p in orphans
+        if p.get("category", "") in ORPHAN_BLOCKING_CATEGORIES
+    ]
+    for p in blocking:
+        addr = ((p.get("properties") or [{}])[0]).get("address", "")
+        logger.warning(
+            "comms_orphaned_blocking_process",
+            extra={
+                "process_id": p.get("id", ""),
+                "process_name": p.get("name", ""),
+                "category": p.get("category", ""),
+                "stage": (p.get("stage") or {}).get("name", ""),
+                "address": addr,
+            },
+        )
+
+    if orphans:
+        logger.info(
+            "comms_orphaned_processes",
+            extra={
+                "total_orphaned": len(orphans),
+                "blocking": len(blocking),
+            },
+        )
+
+    return len(blocking)
+
+
 def generate_portfolio_notes(
     portfolio_queryset, period_start, period_end, dry_run=False, progress_cb=None,
 ):
@@ -2441,6 +2516,11 @@ def generate_portfolio_notes(
         )
     all_tasks_index = build_tasks_index(all_tasks)
 
+    # Orphaned-process count (once, account-wide)
+    orphaned_blocking_count = _compute_orphaned_blocking_count(
+        all_processes, period_start, period_end, all_tasks_index,
+    )
+
     # Fetch-once: Mason work order sweep (soft-fail — degrades to
     # count-only maintenance when unavailable).
     mason_sweep = None
@@ -2527,6 +2607,7 @@ def generate_portfolio_notes(
                 section["pipeline"],
                 section["mason_maintenance"],
                 section.get("mason_available", True),
+                orphaned_blocking_count=orphaned_blocking_count,
             ):
                 display_name = section.get("display_name", portfolio.name)
                 month_name = period_start.strftime("%B")

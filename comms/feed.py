@@ -648,7 +648,8 @@ def compute_quiet_rollup(feed_events, watching_events, units_list):
 
 
 def is_portfolio_quiet(feed_events, watching_events, quiet_rollup,
-                       pipeline_data, mason_maintenance, mason_available):
+                       pipeline_data, mason_maintenance, mason_available,
+                       orphaned_blocking_count=0):
     """
     Return True only when a portfolio has genuinely nothing to report.
 
@@ -658,7 +659,8 @@ def is_portfolio_quiet(feed_events, watching_events, quiet_rollup,
       3. Zero unresolved unit events (from compute_quiet_rollup)
       4. No open/active eviction in the pipeline
       5. No prior-month open work orders in mason_maintenance
-      6. Zero unmatched LeadSimple processes
+      6. Zero orphaned processes in blocking categories (account-wide,
+         computed once per generation run — not per portfolio)
       7. Mason data was available (mason_available is True) — when Mason is
          down, open WOs vanish from every source, creating a false-quiet
     """
@@ -675,7 +677,7 @@ def is_portfolio_quiet(feed_events, watching_events, quiet_rollup,
                 return False
     if mason_maintenance.get("open"):
         return False
-    if (pipeline_data.get("unmatched_count") or 0) > 0:
+    if orphaned_blocking_count > 0:
         return False
     if not mason_available:
         return False

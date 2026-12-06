@@ -1685,7 +1685,7 @@ def _quiet_section(portfolio_name, display_name, *, unit_count=1, units=None,
         "mason_maintenance": {"completed": [], "open": [], "deferred": []},
         "has_unattributed_costs": False,
         "text_index": {},
-        "pipeline": {"processes_by_category": {}, "total_count": 0, "unmatched_count": 0, "_has_data": False, "_degraded": False},
+        "pipeline": {"processes_by_category": {}, "total_count": 0, "_has_data": False, "_degraded": False},
         "lease_facts": {"dated_events": [], "standing_situations": []},
         "mason_available": True,
         "feed_events": [],
@@ -1792,9 +1792,8 @@ class TestQuietTemplate:
         ("feed_events", {"feed_events": [MagicMock()]}),
         ("watching_events", {"watching_events": [MagicMock()]}),
         ("unresolved_events", {"quiet_rollup": {"remaining": 0, "suppress": True, "unresolved_events": [{"address": "X"}]}}),
-        ("eviction", {"pipeline": {"processes_by_category": {"late_rent": [{"stage_name": "Eviction", "process_id": "p1"}]}, "unmatched_count": 0, "_has_data": True, "_degraded": False}}),
+        ("eviction", {"pipeline": {"processes_by_category": {"late_rent": [{"stage_name": "Eviction", "process_id": "p1"}]}, "_has_data": True, "_degraded": False}}),
         ("open_wo", {"mason_maintenance": {"completed": [], "open": [{"description": "leak"}], "deferred": []}}),
-        ("unmatched", {"pipeline": {"processes_by_category": {}, "unmatched_count": 1, "_has_data": False, "_degraded": False}}),
         ("mason_unavailable", {"mason_available": False}),
     ])
     @patch("comms.services._call_anthropic")
@@ -1809,6 +1808,26 @@ class TestQuietTemplate:
         section = _quiet_section(p.name, "123 Main St")
         section.update(override)
         mock_build.return_value = section
+        mock_ai.return_value = ({"intro": "AI note.", "process_summaries": {}}, None)
+
+        generate_portfolio_notes(
+            Portfolio.objects.filter(pk=p.pk), PERIOD_START, PERIOD_END,
+        )
+
+        mock_ai.assert_called_once()
+
+    @patch("comms.services._compute_orphaned_blocking_count", return_value=1)
+    @patch("comms.services._call_anthropic")
+    @patch("comms.services.build_portfolio_section")
+    @patch("integrations.leadsimple.client.fetch_tasks", return_value=[])
+    @patch("integrations.leadsimple.client.fetch_processes", return_value=[])
+    def test_orphaned_blocking_routes_to_model(
+        self, mock_fetch_proc, mock_fetch_tasks, mock_build, mock_ai,
+        mock_orphan, portfolios,
+    ):
+        """Nonzero orphaned_blocking_count routes to the model, not template."""
+        p = portfolios[0]
+        mock_build.return_value = _quiet_section(p.name, "123 Main St")
         mock_ai.return_value = ({"intro": "AI note.", "process_summaries": {}}, None)
 
         generate_portfolio_notes(
