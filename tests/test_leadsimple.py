@@ -16,6 +16,7 @@ from integrations.leadsimple.services import (
     PROCESS_TYPE_MAP,
     ET,
     _parse_dt_et,
+    _MANUAL_UNIT_ALIASES,
     _strip_street_number_prefix,
     build_owner_data,
     build_unit_lookup,
@@ -1501,3 +1502,132 @@ class TestStripStreetNumberPrefix:
 
     def test_empty_unit_unchanged(self):
         assert _strip_street_number_prefix("", "245 Weaverville Highway") == ""
+
+
+# ---------------------------------------------------------------------------
+# Tests: manual unit alias overrides in match_to_units
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.django_db
+class TestManualUnitAliases:
+    @pytest.fixture
+    def portfolio(self):
+        return Portfolio.objects.create(rentvine_id=900, name="Alias Portfolio")
+
+    # -- Hillside --
+    @pytest.fixture
+    def prop_hillside(self, portfolio):
+        return Property.objects.create(
+            rentvine_id=901, portfolio=portfolio,
+            address_line_1="240 Hillside Street",
+            city="Asheville", state="NC", postal_code="28801", is_active=True,
+        )
+
+    @pytest.fixture
+    def unit_hillside_upper(self, prop_hillside):
+        return Unit.objects.create(
+            rentvine_id=911, property=prop_hillside,
+            name="240 Hillside St - A Upper",
+            address_line_1="240 Hillside Street",
+            unit_number="Unit A - Upper Level Unit",
+            is_active=True,
+        )
+
+    # -- Huffman --
+    @pytest.fixture
+    def prop_huffman(self, portfolio):
+        return Property.objects.create(
+            rentvine_id=902, portfolio=portfolio,
+            address_line_1="34 Huffman Road",
+            city="Asheville", state="NC", postal_code="28801", is_active=True,
+        )
+
+    @pytest.fixture
+    def unit_huffman_top(self, prop_huffman):
+        return Unit.objects.create(
+            rentvine_id=912, property=prop_huffman,
+            name="34 Huffman Rd - A Top",
+            address_line_1="34 Huffman Road",
+            unit_number="Unit A - Top Level Unit",
+            is_active=True,
+        )
+
+    # -- Reems Creek --
+    @pytest.fixture
+    def prop_reems(self, portfolio):
+        return Property.objects.create(
+            rentvine_id=903, portfolio=portfolio,
+            address_line_1="130 Reems Creek Road",
+            city="Asheville", state="NC", postal_code="28801", is_active=True,
+        )
+
+    @pytest.fixture
+    def unit_reems_3(self, prop_reems):
+        return Unit.objects.create(
+            rentvine_id=913, property=prop_reems,
+            name="130 Reems Creek Rd - 3",
+            address_line_1="130 Reems Creek Road - 3",
+            unit_number="",
+            is_active=True,
+        )
+
+    def test_hillside_alias_resolves(self, unit_hillside_upper):
+        lookup = build_unit_lookup(Unit.objects.filter(pk=unit_hillside_upper.pk))
+        proc = _make_process(
+            "alias-hillside-001", "98e21401-58d3-4a6a-b6b0-f22dd11dc831",
+            "Issues", "Open", "working", "2026-05-01T10:00:00Z", None,
+            "240 Hillside Street", "Top Level Unit",
+        )
+        matched = match_to_units([proc], lookup)
+        assert len(matched) == 1
+        assert matched[0][1] == unit_hillside_upper
+
+    def test_huffman_alias_resolves(self, unit_huffman_top):
+        lookup = build_unit_lookup(Unit.objects.filter(pk=unit_huffman_top.pk))
+        proc = _make_process(
+            "alias-huffman-001", "98e21401-58d3-4a6a-b6b0-f22dd11dc831",
+            "Issues", "Open", "working", "2026-05-01T10:00:00Z", None,
+            "34 Huffman Road", "Top Level Unit",
+        )
+        matched = match_to_units([proc], lookup)
+        assert len(matched) == 1
+        assert matched[0][1] == unit_huffman_top
+
+    def test_reems_creek_alias_resolves(self, unit_reems_3):
+        lookup = build_unit_lookup(Unit.objects.filter(pk=unit_reems_3.pk))
+        proc = _make_process(
+            "alias-reems-001", "98e21401-58d3-4a6a-b6b0-f22dd11dc831",
+            "Issues", "Open", "working", "2026-05-01T10:00:00Z", None,
+            "130 Reems Creek Road", "3",
+        )
+        matched = match_to_units([proc], lookup)
+        assert len(matched) == 1
+        assert matched[0][1] == unit_reems_3
+
+    def test_unmapped_miss_still_none(self, unit_hillside_upper):
+        """Address/unit combo not in alias table still returns None."""
+        lookup = build_unit_lookup(Unit.objects.filter(pk=unit_hillside_upper.pk))
+        proc = _make_process(
+            "alias-miss-001", "98e21401-58d3-4a6a-b6b0-f22dd11dc831",
+            "Issues", "Open", "working", "2026-05-01T10:00:00Z", None,
+            "999 Nowhere Lane", "ZZZ",
+        )
+        matched = match_to_units([proc], lookup)
+        assert len(matched) == 1
+        assert matched[0][1] is None
+
+    def test_direct_hit_skips_alias(self, unit_hillside_upper):
+        """Direct match never logs alias event."""
+        lookup = build_unit_lookup(Unit.objects.filter(pk=unit_hillside_upper.pk))
+        proc = _make_process(
+            "alias-direct-001", "98e21401-58d3-4a6a-b6b0-f22dd11dc831",
+            "Issues", "Open", "working", "2026-05-01T10:00:00Z", None,
+            "240 Hillside Street", "Unit A - Upper Level Unit",
+        )
+        with patch("integrations.leadsimple.services.logger") as mock_logger:
+            matched = match_to_units([proc], lookup)
+            assert matched[0][1] == unit_hillside_upper
+            # No alias log should fire
+            for call in mock_logger.info.call_args_list:
+                assert call[0][0] != "leadsimple_alias_match"

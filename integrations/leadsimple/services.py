@@ -117,6 +117,14 @@ def _strip_street_number_prefix(raw_unit, address):
     return raw_unit
 
 
+_MANUAL_UNIT_ALIASES = {
+    # (normalized process addr, normalized process unit) -> core lookup key
+    ("240 hillside st", "toplevelunit"): ("240 hillside st", "aupperlevelunit"),
+    ("34 huffman rd", "toplevelunit"): ("34 huffman rd", "atoplevelunit"),
+    ("130 reems creek rd", "3"): ("130 reems creek rd - 3", ""),
+}
+
+
 def normalize_unit_number(raw):
     """
     Normalize a unit number for matching.
@@ -534,6 +542,21 @@ def match_to_units(processes, unit_lookup):
         # Fallback: try empty unit_number (single-unit match)
         if unit is None and norm_unit:
             unit = unit_lookup.get((norm_addr, ""))
+
+        # Fallback: manual alias table
+        if unit is None:
+            alias_key = _MANUAL_UNIT_ALIASES.get((norm_addr, norm_unit))
+            if alias_key is not None:
+                unit = unit_lookup.get(alias_key)
+                if unit is not None:
+                    logger.info(
+                        "leadsimple_alias_match",
+                        extra={
+                            "process_id": proc.get("id", ""),
+                            "from": (norm_addr, norm_unit),
+                            "to": alias_key,
+                        },
+                    )
 
         matched.append((proc, unit))
 
