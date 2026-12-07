@@ -23,6 +23,8 @@ from django.template.loader import render_to_string
 from django.utils import timezone
 from sendgrid.helpers.mail import Cc, Mail, SandBoxMode, MailSettings
 
+from maintenance.sanitizers import scrub_owner_phrasing
+
 from .models import EmailDraft, PortfolioMaintenanceNote, PortfolioMonthlyNote, VoiceGuide
 from .registry import PRODUCTS
 
@@ -325,8 +327,8 @@ def _build_work_order_payload(address_groups, section_label, *, name_re=None, se
         return f"{section_label}: none"
 
     def _scrub(text):
-        """Apply tenant-name and phone-number scrubbing."""
-        return scrub_phone_numbers(scrub_tenant_names(text, name_re))
+        """Apply tenant-name, phone-number, and owner-phrasing scrubbing."""
+        return scrub_owner_phrasing(scrub_phone_numbers(scrub_tenant_names(text, name_re)))
 
     total = sum(len(g["work_orders"]) for g in address_groups)
     lines = [f"{section_label} ({total}):"]
@@ -476,6 +478,25 @@ def _build_work_order_payload(address_groups, section_label, *, name_re=None, se
     return "\n".join(lines)
 
 
+_WO_TYPE_TITLES = {
+    "turn": "Unit turnover",
+    "preventative": "Preventative maintenance",
+    "reactive": "Maintenance request",
+}
+
+
+def _generic_wo_title(wo_dict):
+    """Derive a short factual title when the original contains owner phrasing.
+
+    Hierarchy: zi_category (most specific) → work_order_type → universal default.
+    """
+    zi_cat = wo_dict.get("zi_category")
+    if zi_cat:
+        return f"{zi_cat} repair"
+    wo_type = wo_dict.get("work_order_type", "")
+    return _WO_TYPE_TITLES.get(wo_type, "Maintenance")
+
+
 def _build_turn_prompt_section(turns, data):
     """Build the unit-turn section of the AI prompt.
 
@@ -511,7 +532,7 @@ def _build_turn_prompt_section(turns, data):
             if zi_items:
                 completed_items.extend(_format_zi_items_for_prompt(zi_items))
             elif wo.get("description"):
-                completed_items.append(wo["description"][:200])
+                completed_items.append(scrub_owner_phrasing(wo["description"][:200]))
 
         if not completed_items:
             continue
@@ -2957,6 +2978,7 @@ def generate_portfolio_maintenance_notes(
         _build_name_regex,
         build_seasonal_wo_summary,
         build_tenant_name_set,
+        contains_owner_phrasing,
         default_send_date as _default_send_date,
         validate_no_banned_words,
         validate_no_tenant_names,
@@ -3150,7 +3172,7 @@ def generate_portfolio_maintenance_notes(
             # Must happen BEFORE snapshot freeze (line ~2251) so the
             # snapshot dict carries the final title.
             wo_titles = ai_result.get("wo_titles", {})
-            title_path_counts = {"ai_title": 0, "ai_title_truncated": 0, "original_kept": 0, "zi_kept": 0}
+            title_path_counts = {"ai_title": 0, "ai_title_truncated": 0, "original_kept": 0, "zi_kept": 0, "owner_phrasing_replaced": 0}
             for section in ("open", "scheduled", "completed", "cancelled"):
                 for group in data.get(section, []):
                     for wo_dict in group["work_orders"]:
@@ -3165,7 +3187,11 @@ def generate_portfolio_maintenance_notes(
                                 else:
                                     title_path_counts["ai_title_truncated"] += 1
                             else:
-                                title_path_counts["original_kept"] += 1
+                                if contains_owner_phrasing(wo_dict["title"]):
+                                    wo_dict["title"] = _generic_wo_title(wo_dict)
+                                    title_path_counts["owner_phrasing_replaced"] += 1
+                                else:
+                                    title_path_counts["original_kept"] += 1
                         # Hard cap: any title over 40 chars gets truncated
                         # at the last whole word within 40, regardless of source.
                         if len(wo_dict["title"]) > 40:

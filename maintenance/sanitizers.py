@@ -349,3 +349,48 @@ def validate_no_third_person_owner(html: str) -> None:
             raise ValueError(
                 f"Third-person owner phrasing found in output HTML: '{match.group()}'"
             )
+
+
+# ---------------------------------------------------------------------------
+# 1f. Owner-phrasing scrub (input sanitization, complements 1e validator)
+# ---------------------------------------------------------------------------
+
+
+def contains_owner_phrasing(text: str) -> bool:
+    """Return True if text contains any third-person owner phrasing.
+
+    Reuses _THIRD_PERSON_OWNER_PATTERNS so the check and the validator
+    agree on what counts.
+    """
+    if not text:
+        return False
+    return any(p.search(text) for p in _THIRD_PERSON_OWNER_PATTERNS)
+
+
+_OWNER_SCRUB_REPLACEMENTS = {
+    r"\bthe owner\b": "[property owner]",
+    r"\bowner has been\b": "[property owner was]",
+    r"\binformed the owner\b": "[notified property owner]",
+    r"\bno vendor has been assigned\b": "[no vendor assigned yet]",
+}
+
+# Build paired list: (compiled pattern, replacement string).
+# Uses the same source patterns as _THIRD_PERSON_OWNER_PATTERNS.
+_OWNER_SCRUB_PAIRS = [
+    (pattern, _OWNER_SCRUB_REPLACEMENTS[pattern.pattern])
+    for pattern in _THIRD_PERSON_OWNER_PATTERNS
+]
+
+
+def scrub_owner_phrasing(text: str) -> str:
+    """Replace third-person owner phrasing with neutral placeholders.
+
+    Covers every pattern in _THIRD_PERSON_OWNER_PATTERNS so the scrub
+    and the validator can never disagree.  Placeholder style matches
+    scrub_tenant_names → '[tenant]'.  Returns cleaned text.
+    """
+    if not text:
+        return text
+    for pattern, replacement in _OWNER_SCRUB_PAIRS:
+        text = pattern.sub(replacement, text)
+    return text
