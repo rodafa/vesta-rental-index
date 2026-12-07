@@ -622,7 +622,7 @@ def _format_period_label(period_type, period_start, period_end):
     )
 
 
-def _call_anthropic(voice_guide_text, user_prompt, _retry=False):
+def _call_anthropic(voice_guide_text, user_prompt, _retry=False, required_keys=("intro",)):
     """
     Call the Anthropic API with a voice guide and user prompt.
 
@@ -648,7 +648,7 @@ def _call_anthropic(voice_guide_text, user_prompt, _retry=False):
                 "comms_anthropic_truncated_retrying",
                 extra={"stop_reason": response.stop_reason},
             )
-            return _call_anthropic(voice_guide_text, user_prompt, _retry=True)
+            return _call_anthropic(voice_guide_text, user_prompt, _retry=True, required_keys=required_keys)
         logger.warning("comms_anthropic_rejected", extra={"reason": "truncated"})
         return (None, "truncated")
 
@@ -678,9 +678,17 @@ def _call_anthropic(voice_guide_text, user_prompt, _retry=False):
         return (None, "invalid_json")
 
     # Gate: required keys
-    if "intro" not in parsed:
-        logger.warning("comms_anthropic_rejected", extra={"reason": "invalid_json"})
-        return (None, "invalid_json")
+    missing = [k for k in required_keys if k not in parsed]
+    if missing:
+        logger.warning(
+            "comms_anthropic_rejected",
+            extra={
+                "reason": "missing_keys",
+                "missing_keys": missing,
+                "present_keys": list(parsed.keys()),
+            },
+        )
+        return (None, "missing_keys")
 
     return (parsed, None)
 
@@ -3060,7 +3068,10 @@ def generate_portfolio_maintenance_notes(
                 data, portfolio.name, period_start, period_end,
                 name_re=name_re, send_date=send_date,
             )
-            ai_result, _rejection = _call_anthropic(voice_guide.instructions, user_prompt)
+            ai_result, _rejection = _call_anthropic(
+                voice_guide.instructions, user_prompt,
+                required_keys=("wo_summaries",),
+            )
             if ai_result is None:
                 ai_result = {"intro": ""}
 
