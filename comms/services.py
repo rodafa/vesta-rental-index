@@ -497,6 +497,60 @@ def _generic_wo_title(wo_dict):
     return _WO_TYPE_TITLES.get(wo_type, "Maintenance")
 
 
+def _resolve_wo_titles(data, wo_titles, contains_owner_phrasing_fn):
+    """Resolve titles for all work orders and propagate to turn trade dicts.
+
+    Single pass: resolves each bucket WO title (AI title → owner-phrasing
+    fallback → original kept), applies 40-char hard cap, then copies the
+    resolved title to the matching turn trade dict by work_order_number.
+
+    Returns title_path_counts dict for logging.
+    """
+    title_path_counts = {
+        "ai_title": 0,
+        "ai_title_truncated": 0,
+        "original_kept": 0,
+        "zi_kept": 0,
+        "owner_phrasing_replaced": 0,
+    }
+
+    # Phase 1: resolve titles on bucket WO dicts (which carry full fields)
+    resolved = {}  # work_order_number → final title
+    for section in ("open", "scheduled", "completed", "cancelled"):
+        for group in data.get(section, []):
+            for wo_dict in group["work_orders"]:
+                if wo_dict.get("is_punch_list") or wo_dict.get("zi_items"):
+                    title_path_counts["zi_kept"] += 1
+                else:
+                    ai_title = wo_titles.get(wo_dict["work_order_number"], "")
+                    if ai_title:
+                        wo_dict["title"] = ai_title
+                        if len(ai_title) <= 40:
+                            title_path_counts["ai_title"] += 1
+                        else:
+                            title_path_counts["ai_title_truncated"] += 1
+                    else:
+                        if contains_owner_phrasing_fn(wo_dict["title"]):
+                            wo_dict["title"] = _generic_wo_title(wo_dict)
+                            title_path_counts["owner_phrasing_replaced"] += 1
+                        else:
+                            title_path_counts["original_kept"] += 1
+                # Hard cap: any title over 40 chars gets truncated
+                # at the last whole word within 40, regardless of source.
+                if len(wo_dict["title"]) > 40:
+                    wo_dict["title"] = wo_dict["title"][:40].rsplit(" ", 1)[0]
+                resolved[wo_dict["work_order_number"]] = wo_dict["title"]
+
+    # Phase 2: propagate resolved titles to turn trade dicts
+    for turn in data.get("turns", []):
+        for trade in turn.get("trades", []):
+            final = resolved.get(trade["work_order_number"])
+            if final is not None:
+                trade["title"] = final
+
+    return title_path_counts
+
+
 def _build_turn_prompt_section(turns, data):
     """Build the unit-turn section of the AI prompt.
 
@@ -3169,33 +3223,13 @@ def generate_portfolio_maintenance_notes(
                         wo_dict["ai_summary"] = ai_text
 
             # Attach AI-generated short titles to non-zInspector WOs.
-            # Must happen BEFORE snapshot freeze (line ~2251) so the
-            # snapshot dict carries the final title.
+            # Must happen BEFORE snapshot freeze so the snapshot dict
+            # carries the final title — both bucket WO dicts and turn
+            # trade dicts.
             wo_titles = ai_result.get("wo_titles", {})
-            title_path_counts = {"ai_title": 0, "ai_title_truncated": 0, "original_kept": 0, "zi_kept": 0, "owner_phrasing_replaced": 0}
-            for section in ("open", "scheduled", "completed", "cancelled"):
-                for group in data.get(section, []):
-                    for wo_dict in group["work_orders"]:
-                        if wo_dict.get("is_punch_list") or wo_dict.get("zi_items"):
-                            title_path_counts["zi_kept"] += 1
-                        else:
-                            ai_title = wo_titles.get(wo_dict["work_order_number"], "")
-                            if ai_title:
-                                wo_dict["title"] = ai_title
-                                if len(ai_title) <= 40:
-                                    title_path_counts["ai_title"] += 1
-                                else:
-                                    title_path_counts["ai_title_truncated"] += 1
-                            else:
-                                if contains_owner_phrasing(wo_dict["title"]):
-                                    wo_dict["title"] = _generic_wo_title(wo_dict)
-                                    title_path_counts["owner_phrasing_replaced"] += 1
-                                else:
-                                    title_path_counts["original_kept"] += 1
-                        # Hard cap: any title over 40 chars gets truncated
-                        # at the last whole word within 40, regardless of source.
-                        if len(wo_dict["title"]) > 40:
-                            wo_dict["title"] = wo_dict["title"][:40].rsplit(" ", 1)[0]
+            title_path_counts = _resolve_wo_titles(
+                data, wo_titles, contains_owner_phrasing,
+            )
             logger.info(
                 "wo_title_paths",
                 extra={
