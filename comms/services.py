@@ -3359,44 +3359,66 @@ def _build_structural_intro(open_n, sched_n, comp_n, canc_n):
 
     Replaces the AI-generated intro so the sentence is always consistent
     with the snapshot data — no frozen text that can go stale.
+
+    Cancelled work orders are intentionally omitted from the intro;
+    they still appear in the email body sections.
     """
-    def _wo(n):
-        return "work order" if n == 1 else "work orders"
+    _WORD_MAP = {
+        0: "zero", 1: "one", 2: "two", 3: "three", 4: "four",
+        5: "five", 6: "six", 7: "seven", 8: "eight", 9: "nine",
+        10: "ten",
+    }
 
-    status = []
-    if open_n:
-        status.append(f"{open_n} open {_wo(open_n)}")
-    if sched_n:
-        if open_n:
-            status.append(f"{sched_n} scheduled")
-        else:
-            status.append(f"{sched_n} scheduled {_wo(sched_n)}")
+    def _n(count):
+        """Return count as a word (≤10) or digit string (>10)."""
+        return _WORD_MAP.get(count, str(count))
 
-    actions = []
+    def _job(count):
+        return "job" if count == 1 else "jobs"
+
+    # --- build ordered parts: completed → scheduled → open ---
+    # The first part includes "job"/"jobs"; subsequent parts use bare count.
+    parts = []
     if comp_n:
-        actions.append(f"{comp_n} {'was' if comp_n == 1 else 'were'} completed")
-    if canc_n:
-        actions.append(f"{canc_n} {'was' if canc_n == 1 else 'were'} cancelled")
+        parts.append(
+            f"{_n(comp_n)} {_job(comp_n)} "
+            f"{'was' if comp_n == 1 else 'were'} completed"
+        )
+    if sched_n:
+        if parts:
+            if sched_n == 1:
+                parts.append(f"{_n(sched_n)} is scheduled")
+            else:
+                parts.append(f"{_n(sched_n)} are scheduled")
+        else:
+            parts.append(f"{_n(sched_n)} {_job(sched_n)} is scheduled"
+                         if sched_n == 1
+                         else f"{_n(sched_n)} {_job(sched_n)} are scheduled")
+    if open_n:
+        if parts:
+            if open_n == 1:
+                parts.append(f"{_n(open_n)} is still open")
+            else:
+                parts.append(f"{_n(open_n)} are still open")
+        else:
+            if open_n == 1:
+                parts.append(f"{_n(open_n)} {_job(open_n)} is still open")
+            else:
+                parts.append(f"{_n(open_n)} {_job(open_n)} are still open")
 
-    if not status and not actions:
-        return "There were no work orders last week."
+    if not parts:
+        return "No maintenance activity at your properties last week."
 
-    if status:
-        first_n = open_n if open_n else sched_n
-        verb = "was" if first_n == 1 else "were"
-        status_text = " and ".join(status)
-        if actions:
-            actions_text = " and ".join(actions)
-            return f"Last week there {verb} {status_text}. {actions_text.capitalize()}."
-        return f"Last week there {verb} {status_text}."
+    opener = "Here's what happened at your properties last week."
 
-    # Only actions, no status
-    if len(actions) == 1:
-        if comp_n:
-            return f"Last week {comp_n} {_wo(comp_n)} {'was' if comp_n == 1 else 'were'} completed."
-        return f"Last week {canc_n} {_wo(canc_n)} {'was' if canc_n == 1 else 'were'} cancelled."
-    actions_text = " and ".join(actions)
-    return f"Last week {actions_text}."
+    if len(parts) == 1:
+        detail = f"{parts[0].capitalize()}."
+    elif len(parts) == 2:
+        detail = f"{parts[0].capitalize()}, and {parts[1]}."
+    else:
+        detail = f"{parts[0].capitalize()}, {parts[1]}, and {parts[2]}."
+
+    return f"{opener} {detail}"
 
 
 def render_maintenance_notes_html_from_snapshot(snapshot, *, send_date=None):
