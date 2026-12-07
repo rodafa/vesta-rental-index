@@ -274,6 +274,12 @@ class PortfolioMaintenanceNote(models.Model):
         ),
     )
 
+    validation_flags = models.JSONField(
+        default=dict,
+        blank=True,
+        help_text="Machine-checked validation results, e.g. AI rejection reason.",
+    )
+
     generated_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
 
