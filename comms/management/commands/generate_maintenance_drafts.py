@@ -94,6 +94,7 @@ class Command(BaseCommand):
             self.style.SUCCESS(
                 f"Done: generated={result['generated']}  "
                 f"skipped={result['skipped']}  "
+                f"rejected={result['rejected']}  "
                 f"errors={result['errors']}"
             )
         )

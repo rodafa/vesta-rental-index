@@ -14,6 +14,8 @@
   function esc(s) { return (s || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;'); }
   function words(t) { t = (t || '').trim(); return t ? t.split(/\s+/).length : 0; }
   function initials(name) { var p = (name || '').trim().split(/\s+/); return ((p[0] || '')[0] || '') + ((p[1] || '')[0] || ''); }
+  function isRejected(n) { return !!((n.validation_flags || {}).rejected); }
+  function rejectedReason(n) { var r = (n.validation_flags || {}).rejected; return r ? '\ud83d\udeab Rejected: ' + r + ' \u2014 regenerate this note' : ''; }
 
   function toast(msg, kind) {
     var t = $('toast');
@@ -168,6 +170,7 @@
           '<div><div class="row-name">' + esc(n.portfolio_name) + '</div>' +
           '<div class="row-owners">' + esc(ownersLine(n.owners)) + '</div></div>' +
           '<span class="badge badge-' + n.status + '">' + n.status + '</span>' +
+          (isRejected(n) ? '<span class="badge badge-warn" title="' + esc(rejectedReason(n)) + '">\u26a0</span>' : '') +
         '</div>' +
         '<div class="row-foot">' +
           '<span class="row-meta">' +
@@ -203,6 +206,18 @@
     var st = $('note-status');
     st.className = 'badge badge-' + n.status;
     st.textContent = n.status;
+
+    var warnEl = $('note-validation-warn');
+    if (warnEl) {
+      var warnText = rejectedReason(n);
+      if (warnText) {
+        warnEl.style.display = '';
+        warnEl.textContent = warnText;
+      } else {
+        warnEl.style.display = 'none';
+        warnEl.textContent = '';
+      }
+    }
 
     var snap = n.work_order_snapshot || {};
     var introText = snap.intro || '';

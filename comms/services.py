@@ -2987,6 +2987,7 @@ def generate_portfolio_maintenance_notes(
 
     generated = 0
     skipped = 0
+    rejected = 0
     errors = []
 
     portfolios = list(portfolio_queryset)
@@ -3068,12 +3069,50 @@ def generate_portfolio_maintenance_notes(
                 data, portfolio.name, period_start, period_end,
                 name_re=name_re, send_date=send_date,
             )
-            ai_result, _rejection = _call_anthropic(
+            ai_result, rejection_reason = _call_anthropic(
                 voice_guide.instructions, user_prompt,
                 required_keys=("wo_summaries",),
             )
-            if ai_result is None:
-                ai_result = {"intro": ""}
+            if rejection_reason:
+                logger.warning(
+                    "comms_maintenance_note_rejected",
+                    extra={
+                        "portfolio_id": portfolio.pk,
+                        "portfolio": portfolio.name,
+                        "period_start": str(period_start),
+                        "reason": rejection_reason,
+                    },
+                )
+                if not dry_run:
+                    rej_snapshot = {
+                        "open": data["open"],
+                        "scheduled": data["scheduled"],
+                        "completed": data["completed"],
+                        "cancelled": data["cancelled"],
+                    }
+                    if use_mason:
+                        rej_snapshot["_mason_path"] = True
+                    if send_date and isinstance(send_date, _date):
+                        rej_snapshot["_send_date"] = str(send_date)
+                    if data.get("turns"):
+                        rej_snapshot["turns"] = data["turns"]
+                    PortfolioMaintenanceNote.objects.update_or_create(
+                        portfolio=portfolio,
+                        period_type=period_type,
+                        period_start=period_start,
+                        defaults={
+                            "period_end": period_end,
+                            "notes_html": "",
+                            "generated_note": "",
+                            "approved_generated_note": "",
+                            "work_order_snapshot": rej_snapshot,
+                            "status": "draft",
+                            "is_edited": False,
+                            "validation_flags": {"rejected": rejection_reason},
+                        },
+                    )
+                rejected += 1
+                continue
 
             # Attach AI summaries to work-order dicts for template rendering
             summaries = ai_result.get("wo_summaries", {})
@@ -3217,6 +3256,7 @@ def generate_portfolio_maintenance_notes(
                     "work_order_snapshot": work_order_snapshot,
                     "status": "draft",
                     "is_edited": False,
+                    "validation_flags": {},
                 },
             )
             generated += 1
@@ -3234,6 +3274,7 @@ def generate_portfolio_maintenance_notes(
     return {
         "generated": generated,
         "skipped": skipped,
+        "rejected": rejected,
         "errors": len(errors),
         "error_details": errors[:20],
     }

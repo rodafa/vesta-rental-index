@@ -213,6 +213,7 @@ def _serialize_maintenance_note(note):
         "updated_at": note.updated_at.isoformat() if note.updated_at else None,
         "approved_at": note.approved_at.isoformat() if note.approved_at else None,
         "approved_by_name": (note.approved_by.get_full_name() or note.approved_by.username) if note.approved_by_id else None,
+        "validation_flags": note.validation_flags or {},
     }
 
 
@@ -337,6 +338,12 @@ def approve_maintenance_note(request, note_id):
         note = PortfolioMaintenanceNote.objects.select_related("portfolio").get(pk=note_id)
     except PortfolioMaintenanceNote.DoesNotExist:
         return JsonResponse({"error": "Not found"}, status=404)
+
+    if (note.validation_flags or {}).get("rejected"):
+        return JsonResponse(
+            {"error": "Cannot approve a rejected note \u2014 regenerate first."},
+            status=400,
+        )
 
     if not note_has_sendable_content(note):
         return JsonResponse({
@@ -477,15 +484,19 @@ def approve_all_maintenance_notes(request):
 
     approved = 0
     skipped_empty = 0
+    rejected_skipped = 0
     now = timezone.now()
     for note in notes:
+        if (note.validation_flags or {}).get("rejected"):
+            rejected_skipped += 1
+            continue
         if not note_has_sendable_content(note):
             skipped_empty += 1
             continue
         _set_note_approved(note, request.user, now=now)
         approved += 1
 
-    return JsonResponse({"approved": approved, "skipped_empty": skipped_empty})
+    return JsonResponse({"approved": approved, "skipped_empty": skipped_empty, "rejected_skipped": rejected_skipped})
 
 
 @require_POST
