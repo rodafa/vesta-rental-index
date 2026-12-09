@@ -1,0 +1,933 @@
+"""
+Leasing-notes API — weekly portfolio-grain notes + owner-grain send.
+
+Fork of comms/maintenance_api.py adapted for PortfolioLeasingNote (weekly period).
+Leasing weeks run Tuesday–Monday (see leasing/periods.py).
+
+Read/view endpoints accept ?start_date=&end_date= or ?week=YYYY-MM-DD:
+    GET    /api/reports/leasing-notes?start_date=&end_date= or ?week=
+    GET    /api/reports/leasing-notes/progress?start_date=&end_date= or ?week=
+
+Mutation/send endpoints require ?week=YYYY-MM-DD (Tuesday token only):
+    PUT    /api/reports/leasing-notes/{id}
+    POST   /api/reports/leasing-notes/{id}/approve
+    POST   /api/reports/leasing-notes/{id}/unapprove
+    POST   /api/reports/leasing-notes/generate
+    POST   /api/reports/leasing-notes/approve-all?week=YYYY-MM-DD
+    POST   /api/reports/leasing-notes/unapprove-all?week=YYYY-MM-DD
+    POST   /api/reports/leasing-notes/delete-all?week=YYYY-MM-DD
+    DELETE /api/reports/leasing-notes/{id}
+
+Owner-grain send (standard week only, ?week=YYYY-MM-DD):
+    GET  /api/reports/leasing-sends/recipients?week=YYYY-MM-DD
+    GET  /api/reports/leasing-sends/recipients/{email}/preview?week=YYYY-MM-DD
+    POST /api/reports/leasing-sends/recipients/{email}/send?week=YYYY-MM-DD
+    POST /api/reports/leasing-sends/recipients/{email}/test-send?week=YYYY-MM-DD
+    POST /api/reports/leasing-sends/send-all?week=YYYY-MM-DD
+
+STATUS: all 15 endpoints are implemented. Awaiting URL wiring in
+leasing/api_urls.py, leasing/sends_urls.py, and config/urls.py.
+
+NOTE: leasing/dashboard_views.py _leasing_note_edit REPLACES edited_notes and
+recommended_actions wholesale while this API's PUT endpoint MERGES individual
+keys. Both run against the same PortfolioLeasingNote rows until the old page
+is deleted in a later build.
+"""
+
+import copy
+import json
+import logging
+import threading
+import time
+from datetime import date, timedelta
+
+from django.conf import settings
+from django.http import JsonResponse
+from django.utils import timezone
+from django.views.decorators.http import require_GET, require_POST, require_http_methods
+
+from comms.models import EmailDraft
+from comms.services import (
+    _format_period_label,
+    _normalize_email,
+    assemble_owner_leasing_email,
+    send_draft,
+)
+from leasing.email_services import get_leasing_recipients_for_period
+from leasing.models import PortfolioLeasingNote
+from leasing.note_services import render_leasing_notes_html_from_snapshot
+
+logger = logging.getLogger(__name__)
+
+PRODUCT = "leasing"
+
+_leasing_gen_lock = threading.Lock()
+_leasing_gen_started_at = None   # monotonic timestamp or None
+_LEASING_GEN_TTL = 1800          # seconds — auto-expire a stuck lock
+
+
+def _require_access(request):
+    """Check login and role access. Returns JsonResponse on failure, None on success."""
+    if not request.user.is_authenticated:
+        return JsonResponse({"error": "Authentication required"}, status=401)
+    if not request.user.can_access(PRODUCT):
+        return JsonResponse({"error": "Forbidden"}, status=403)
+    return None
+
+
+def _parse_week(request):
+    """Extract period_start from ?week=YYYY-MM-DD. Returns a date (Tuesday) or None."""
+    week_str = request.GET.get("week", "")
+    if not week_str:
+        return None
+    try:
+        d = date.fromisoformat(week_str)
+    except ValueError:
+        return None
+    if d.weekday() != 1:  # Tuesday = 1
+        return None
+    return d
+
+
+def _resolve_period(request):
+    """Resolve view period from explicit range or Tuesday week token.
+
+    Returns (period_start, period_end, explicit) or None.
+    explicit=True: start_date+end_date params, passed through unchanged.
+    explicit=False: Tuesday week token, resolved to Tue-Mon pair.
+    Used by list + progress endpoints only.
+    """
+    start_str = request.GET.get("start_date", "")
+    end_str = request.GET.get("end_date", "")
+    if start_str and end_str:
+        try:
+            s = date.fromisoformat(start_str)
+            e = date.fromisoformat(end_str)
+        except ValueError:
+            return None
+        logger.info(
+            "leasing_explicit_range",
+            extra={"start_date": start_str, "end_date": end_str},
+        )
+        return (s, e, True)
+
+    d = _parse_week(request)
+    if d is None:
+        return None
+    return (d, d + timedelta(days=6), False)
+
+
+def _notes_for_period(period_start, period_end, explicit):
+    """Return PortfolioLeasingNote queryset for the resolved period.
+
+    Standard week (explicit=False): exact match on period_start only
+    (today's behaviour — period_end is not checked).
+    Explicit range (explicit=True): exact match on BOTH period_start
+    and period_end, so only notes from that generation run appear.
+    """
+    qs = PortfolioLeasingNote.objects.filter(
+        period_type="weekly",
+        period_start=period_start,
+        portfolio__is_active=True,
+    )
+    if explicit:
+        qs = qs.filter(period_end=period_end)
+    return qs
+
+
+def _week_has_sent_emails(period_start):
+    """True if any leasing email has been sent for this weekly period."""
+    return EmailDraft.objects.filter(
+        product=PRODUCT,
+        period_type="weekly",
+        period_start=period_start,
+        status="sent",
+    ).exists()
+
+
+def _set_note_draft(note, extra_fields=None):
+    """Reset a note to draft state, clearing approval audit.
+
+    Used by both the PUT-edit path and the unapprove endpoints so the
+    draft-state transition is never duplicated.
+
+    *extra_fields* is an optional dict of {field_name: value} pairs to set
+    on the note before saving (e.g. edited_notes, recommended_actions,
+    notes_html, is_edited for the edit path).  The caller does NOT need to
+    include status, approved_at, approved_by, or updated_at — this function
+    handles those.
+    """
+    note.status = "draft"
+    note.approved_at = None
+    note.approved_by = None
+
+    save_fields = ["status", "approved_at", "approved_by", "updated_at"]
+
+    if extra_fields:
+        for field, value in extra_fields.items():
+            setattr(note, field, value)
+            save_fields.append(field)
+
+    note.save(update_fields=save_fields)
+
+
+def _set_note_approved(note, user, now=None):
+    """Mark a note as approved with audit fields.
+
+    Used by both single-approve and approve-all so the approved-state
+    transition is never duplicated.
+    """
+    if now is None:
+        now = timezone.now()
+    note.status = "approved"
+    note.approved_at = now
+    note.approved_by = user
+    note.save(update_fields=["status", "approved_at", "approved_by", "updated_at"])
+
+
+def _serialize_leasing_note(note):
+    """Serialize a PortfolioLeasingNote for the dashboard JS.
+
+    Compared to the maintenance serializer (_serialize_maintenance_note):
+    - work_order_snapshot is omitted: leasing uses unit_snapshot instead.
+    - validation_flags is omitted: leasing has no AI-rejection concept.
+    - unit_snapshot, edited_notes, recommended_actions, is_edited are added
+      (leasing-specific fields with no maintenance equivalent).
+    """
+    owners = list(
+        note.portfolio.owners.filter(is_active=True)
+        .exclude(email="")
+        .exclude(email__isnull=True)
+        .order_by("name")
+        .values("pk", "name", "email")
+    )
+
+    display_note = note.approved_generated_note or note.generated_note
+    word_count = len(display_note.split()) if display_note.strip() else 0
+
+    property_count = note.portfolio.properties.filter(is_active=True).count()
+
+    return {
+        "id": note.pk,
+        "portfolio_id": note.portfolio.pk,
+        "portfolio_name": note.portfolio.name,
+        "property_count": property_count,
+        "status": note.status,
+        "generated_note": note.generated_note,
+        "approved_generated_note": note.approved_generated_note,
+        "display_note": display_note,
+        "word_count": word_count,
+        "notes_html": note.notes_html,
+        "unit_snapshot": note.unit_snapshot,
+        "edited_notes": note.edited_notes,
+        "recommended_actions": note.recommended_actions,
+        "is_edited": note.is_edited,
+        "owners": [
+            {"id": o["pk"], "name": o["name"], "email": o["email"]}
+            for o in owners
+        ],
+        "generated_at": note.generated_at.isoformat() if note.generated_at else None,
+        "updated_at": note.updated_at.isoformat() if note.updated_at else None,
+        "approved_at": note.approved_at.isoformat() if note.approved_at else None,
+        "approved_by_name": (note.approved_by.get_full_name() or note.approved_by.username) if note.approved_by_id else None,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Leasing-notes endpoints (Layer 1)
+# ---------------------------------------------------------------------------
+
+
+@require_GET
+def list_leasing_notes(request):
+    """GET /api/reports/leasing-notes?week=YYYY-MM-DD
+    or  ?start_date=YYYY-MM-DD&end_date=YYYY-MM-DD"""
+    err = _require_access(request)
+    if err:
+        return err
+
+    resolved = _resolve_period(request)
+    if not resolved:
+        return JsonResponse([], safe=False)
+
+    period_start, period_end, explicit = resolved
+
+    notes = (
+        _notes_for_period(period_start, period_end, explicit)
+        .select_related("portfolio")
+        .order_by("portfolio__name")
+    )
+
+    return JsonResponse([_serialize_leasing_note(n) for n in notes], safe=False)
+
+
+@require_http_methods(["PUT", "DELETE"])
+def leasing_note_detail(request, note_id):
+    """PUT or DELETE /api/reports/leasing-notes/{id}"""
+    err = _require_access(request)
+    if err:
+        return err
+
+    try:
+        note = PortfolioLeasingNote.objects.select_related("portfolio").get(pk=note_id)
+    except PortfolioLeasingNote.DoesNotExist:
+        return JsonResponse({"error": "Not found"}, status=404)
+
+    if request.method == "DELETE":
+        if note.status == "approved":
+            return JsonResponse(
+                {"error": "Unapprove before deleting"}, status=400
+            )
+        if note.edited_notes or note.recommended_actions:
+            return JsonResponse(
+                {"error": "This note has hand-written edits \u2014 clear them before deleting"},
+                status=400,
+            )
+        note.delete()
+        return JsonResponse({}, status=200)
+
+    # PUT — discrete-field edit (per-unit AI note + recommended actions)
+    try:
+        body = json.loads(request.body)
+    except json.JSONDecodeError:
+        return JsonResponse({"error": "Invalid JSON"}, status=400)
+
+    if not isinstance(body, dict):
+        return JsonResponse({"error": "Expected JSON object"}, status=400)
+
+    edits = body.get("edits", {})
+    actions = body.get("recommended_actions", {})
+
+    if not isinstance(edits, dict):
+        return JsonResponse({"error": "'edits' must be a dict"}, status=400)
+    if not isinstance(actions, dict):
+        return JsonResponse({"error": "'recommended_actions' must be a dict"}, status=400)
+
+    # Build set of valid unit IDs from the frozen snapshot
+    valid_unit_ids = set()
+    for ctx in (note.unit_snapshot or {}).get("unit_contexts", []):
+        valid_unit_ids.add(str(ctx["unit_id"]))
+
+    # Validate all keys before mutating anything
+    unmatched = []
+    for uid in edits:
+        if str(uid) not in valid_unit_ids:
+            unmatched.append({"unit_id": uid, "field": "edits", "reason": "not found in unit_snapshot"})
+    for uid in actions:
+        if str(uid) not in valid_unit_ids:
+            unmatched.append({"unit_id": uid, "field": "recommended_actions", "reason": "not found in unit_snapshot"})
+
+    if unmatched:
+        return JsonResponse(
+            {"error": "Unmatched edits \u2014 nothing saved", "unmatched": unmatched},
+            status=422,
+        )
+
+    # Merge into deep copies — empty string deletes the key
+    merged_edits = copy.deepcopy(note.edited_notes or {})
+    for uid, text in edits.items():
+        uid = str(uid)
+        if text:
+            merged_edits[uid] = text
+        else:
+            merged_edits.pop(uid, None)
+
+    merged_actions = copy.deepcopy(note.recommended_actions or {})
+    for uid, text in actions.items():
+        uid = str(uid)
+        if text:
+            merged_actions[uid] = text
+        else:
+            merged_actions.pop(uid, None)
+
+    notes_html = render_leasing_notes_html_from_snapshot(
+        note.unit_snapshot,
+        edited_notes=merged_edits,
+        recommended_actions=merged_actions,
+    )
+
+    _set_note_draft(note, extra_fields={
+        "edited_notes": merged_edits,
+        "recommended_actions": merged_actions,
+        "notes_html": notes_html,
+        "is_edited": True,
+    })
+
+    return JsonResponse(_serialize_leasing_note(note))
+
+
+@require_POST
+def approve_leasing_note(request, note_id):
+    """POST /api/reports/leasing-notes/{id}/approve"""
+    err = _require_access(request)
+    if err:
+        return err
+
+    try:
+        note = PortfolioLeasingNote.objects.select_related("portfolio").get(pk=note_id)
+    except PortfolioLeasingNote.DoesNotExist:
+        return JsonResponse({"error": "Not found"}, status=404)
+
+    if not (note.notes_html and note.notes_html.strip()):
+        return JsonResponse({
+            "error": "Cannot approve: this note has no email content. Re-generate this portfolio.",
+        }, status=422)
+
+    _set_note_approved(note, request.user)
+
+    return JsonResponse(_serialize_leasing_note(note))
+
+
+@require_POST
+def unapprove_leasing_note(request, note_id):
+    """POST /api/reports/leasing-notes/{id}/unapprove"""
+    err = _require_access(request)
+    if err:
+        return err
+
+    try:
+        note = PortfolioLeasingNote.objects.select_related("portfolio").get(pk=note_id)
+    except PortfolioLeasingNote.DoesNotExist:
+        return JsonResponse({"error": "Not found"}, status=404)
+
+    if note.status != "approved":
+        return JsonResponse({"error": "Note is not approved"}, status=400)
+
+    if _week_has_sent_emails(note.period_start):
+        return JsonResponse(
+            {"error": "Emails have already been sent for this week \u2014 cannot unapprove."},
+            status=409,
+        )
+
+    _set_note_draft(note)
+    return JsonResponse(_serialize_leasing_note(note))
+
+
+@require_POST
+def generate_leasing_notes_api(request):
+    """POST /api/reports/leasing-notes/generate — background generation.
+
+    generate_portfolio_leasing_note (note_services.py) skips a note when
+    status == "approved" OR approved_generated_note is non-empty OR
+    is_edited is True. This differs from maintenance's wipe-and-regenerate:
+    an edited DRAFT is also skipped, not just an approved note. Do not
+    change that lock behaviour here.
+    """
+    err = _require_access(request)
+    if err:
+        return err
+
+    try:
+        body = json.loads(request.body)
+    except json.JSONDecodeError:
+        return JsonResponse({"ok": False, "error": "Invalid JSON"}, status=400)
+
+    start_str = body.get("start_date", "")
+    end_str = body.get("end_date", "")
+    if not start_str or not end_str:
+        return JsonResponse(
+            {"ok": False, "error": "start_date and end_date required"}, status=400
+        )
+
+    try:
+        period_start = date.fromisoformat(start_str)
+        period_end = date.fromisoformat(end_str)
+    except ValueError:
+        return JsonResponse(
+            {"ok": False, "error": "Invalid date format (YYYY-MM-DD)"}, status=400
+        )
+
+    is_dry_run = body.get("dry_run", False)
+
+    # Concurrency guard with TTL auto-expiry
+    global _leasing_gen_started_at
+    with _leasing_gen_lock:
+        if _leasing_gen_started_at is not None:
+            elapsed = time.monotonic() - _leasing_gen_started_at
+            if elapsed < _LEASING_GEN_TTL:
+                return JsonResponse(
+                    {"ok": False, "error": "Generation already in progress"}, status=409
+                )
+            logger.warning(
+                "leasing_gen_lock_expired",
+                extra={"elapsed_seconds": round(elapsed)},
+            )
+        _leasing_gen_started_at = time.monotonic()
+
+    from comms.services import get_portfolio_generation_scope
+    from leasing.note_services import generate_portfolio_leasing_note
+
+    portfolios = get_portfolio_generation_scope()
+
+    portfolio_name = body.get("portfolio_name", "").strip()
+    if portfolio_name:
+        portfolios = portfolios.filter(name__icontains=portfolio_name)
+
+    portfolios = list(portfolios)
+
+    def _run():
+        global _leasing_gen_started_at
+        try:
+            for portfolio in portfolios:
+                try:
+                    generate_portfolio_leasing_note(
+                        portfolio, period_start, period_end,
+                        dry_run=is_dry_run,
+                    )
+                except Exception:
+                    logger.exception(
+                        "leasing_gen_portfolio_error",
+                        extra={"portfolio_name": portfolio.name},
+                    )
+        except Exception:
+            logger.exception("leasing_gen_background_error")
+        finally:
+            _leasing_gen_started_at = None
+
+    thread = threading.Thread(target=_run, daemon=True)
+    thread.start()
+
+    return JsonResponse({"ok": True})
+
+
+@require_GET
+def leasing_generation_progress(request):
+    """GET /api/reports/leasing-notes/progress?week=YYYY-MM-DD
+    or  ?start_date=YYYY-MM-DD&end_date=YYYY-MM-DD"""
+    err = _require_access(request)
+    if err:
+        return err
+
+    resolved = _resolve_period(request)
+    if not resolved:
+        return JsonResponse({"error": "period params required"}, status=400)
+
+    period_start, period_end, explicit = resolved
+
+    portfolio_name = request.GET.get("portfolio_name", "").strip()
+
+    # Total: distinct portfolios with eligible units carrying a snapshot.
+    # Unlike maintenance (which uses get_portfolio_generation_scope().count()),
+    # leasing skips portfolios with no Available/Waitlist units that have a
+    # UnitLeasingSnapshot for the period, so all-active-portfolios would stall
+    # the progress bar short of 100%.
+    from leasing.models import UnitLeasingSnapshot
+
+    scope_qs = UnitLeasingSnapshot.objects.filter(
+        period_start=period_start,
+        period_end=period_end,
+        unit__rentengine_status__in=["Available", "Waitlist"],
+        unit__property__portfolio__is_active=True,
+    )
+    notes = _notes_for_period(period_start, period_end, explicit)
+
+    if portfolio_name:
+        scope_qs = scope_qs.filter(
+            unit__property__portfolio__name__icontains=portfolio_name,
+        )
+        notes = notes.filter(portfolio__name__icontains=portfolio_name)
+
+    total = scope_qs.values("unit__property__portfolio").distinct().count()
+    generated = notes.count()
+
+    with _leasing_gen_lock:
+        running = (
+            _leasing_gen_started_at is not None
+            and (time.monotonic() - _leasing_gen_started_at) < _LEASING_GEN_TTL
+        )
+
+    return JsonResponse({
+        "generated": generated,
+        "total": total,
+        "running": running,
+    })
+
+
+@require_POST
+def approve_all_leasing_notes(request):
+    """POST /api/reports/leasing-notes/approve-all?week=YYYY-MM-DD"""
+    err = _require_access(request)
+    if err:
+        return err
+
+    period_start = _parse_week(request)
+    if not period_start:
+        return JsonResponse({"error": "week param required"}, status=400)
+
+    notes = PortfolioLeasingNote.objects.filter(
+        period_type="weekly",
+        period_start=period_start,
+        status="draft",
+    )
+
+    approved = 0
+    skipped_empty = 0
+    now = timezone.now()
+    for note in notes:
+        if not (note.notes_html and note.notes_html.strip()):
+            skipped_empty += 1
+            continue
+        _set_note_approved(note, request.user, now=now)
+        approved += 1
+
+    return JsonResponse({"approved": approved, "skipped_empty": skipped_empty})
+
+
+@require_POST
+def unapprove_all_leasing_notes(request):
+    """POST /api/reports/leasing-notes/unapprove-all?week=YYYY-MM-DD"""
+    err = _require_access(request)
+    if err:
+        return err
+
+    period_start = _parse_week(request)
+    if not period_start:
+        return JsonResponse({"error": "week param required"}, status=400)
+
+    if _week_has_sent_emails(period_start):
+        return JsonResponse(
+            {"error": "Emails have already been sent for this week \u2014 cannot unapprove."},
+            status=409,
+        )
+
+    notes = PortfolioLeasingNote.objects.filter(
+        period_type="weekly",
+        period_start=period_start,
+        status="approved",
+    )
+
+    unapproved = 0
+    for note in notes:
+        _set_note_draft(note)
+        unapproved += 1
+
+    return JsonResponse({"unapproved": unapproved})
+
+
+@require_POST
+def delete_all_leasing_notes(request):
+    """POST /api/reports/leasing-notes/delete-all?week=YYYY-MM-DD
+
+    Unlike maintenance (which deletes all drafts unconditionally), leasing
+    skips drafts whose recommended_actions or edited_notes is non-empty.
+    Those are hand-written and cannot be regenerated.
+    """
+    err = _require_access(request)
+    if err:
+        return err
+
+    period_start = _parse_week(request)
+    if not period_start:
+        return JsonResponse({"error": "week param required"}, status=400)
+
+    qs = PortfolioLeasingNote.objects.filter(
+        period_type="weekly",
+        period_start=period_start,
+        status="draft",
+    )
+
+    # Protect notes with hand-written content
+    has_human_edits = 0
+    deletable_pks = []
+    for note in qs:
+        if note.edited_notes or note.recommended_actions:
+            has_human_edits += 1
+        else:
+            deletable_pks.append(note.pk)
+
+    PortfolioLeasingNote.objects.filter(pk__in=deletable_pks).delete()
+
+    return JsonResponse({"deleted": len(deletable_pks), "skipped_has_human_edits": has_human_edits})
+
+
+# ---------------------------------------------------------------------------
+# Owner-sends endpoints (Layer 2)
+# ---------------------------------------------------------------------------
+
+
+@require_GET
+def list_leasing_recipients(request):
+    """GET /api/reports/leasing-sends/recipients?week=YYYY-MM-DD"""
+    err = _require_access(request)
+    if err:
+        return err
+
+    period_start = _parse_week(request)
+    if not period_start:
+        return JsonResponse([], safe=False)
+
+    period_end = period_start + timedelta(days=6)
+    recipients = get_leasing_recipients_for_period(period_start, period_end, period_type="weekly")
+    return JsonResponse(recipients, safe=False)
+
+
+@require_GET
+def preview_leasing_recipient(request, email):
+    """GET /api/reports/leasing-sends/recipients/{email}/preview?week=YYYY-MM-DD"""
+    err = _require_access(request)
+    if err:
+        return err
+
+    period_start = _parse_week(request)
+    if not period_start:
+        return JsonResponse({"error": "week param required"}, status=400)
+
+    period_end = period_start + timedelta(days=6)
+    assembled = assemble_owner_leasing_email(email, period_start, period_end, period_type="weekly")
+    if assembled is None:
+        return JsonResponse({
+            "owner_name": "",
+            "body_html": "",
+            "portfolios": [],
+            "all_approved": False,
+            "unit_count": 0,
+        })
+    return JsonResponse(assembled)
+
+
+@require_POST
+def send_leasing_recipient(request, email):
+    """POST /api/reports/leasing-sends/recipients/{email}/send?week=YYYY-MM-DD"""
+    err = _require_access(request)
+    if err:
+        return err
+
+    period_start = _parse_week(request)
+    if not period_start:
+        return JsonResponse({"error": "week param required"}, status=400)
+
+    period_end = period_start + timedelta(days=6)
+    norm_email = _normalize_email(email)
+
+    assembled = assemble_owner_leasing_email(norm_email, period_start, period_end, period_type="weekly")
+
+    if assembled is None:
+        return JsonResponse({
+            "ok": False,
+            "error": "No content to send",
+        }, status=400)
+
+    if not assembled["all_approved"]:
+        gating = [
+            p["name"] for p in assembled["portfolios"]
+            if p["status"] != "approved"
+        ]
+        return JsonResponse({
+            "ok": False,
+            "error": "Not all portfolios are approved",
+            "gating_portfolios": gating,
+        }, status=400)
+
+    if not assembled["body_html"]:
+        return JsonResponse({
+            "ok": False,
+            "error": "No content to send",
+        }, status=400)
+
+    from core.models import Owner
+
+    rep_owner = Owner.objects.filter(
+        is_active=True,
+        email__iexact=norm_email,
+    ).order_by("pk").first()
+
+    if not rep_owner:
+        return JsonResponse({
+            "ok": False,
+            "error": f"No active owner found for {norm_email}",
+        }, status=400)
+
+    period_label = _format_period_label("weekly", period_start, period_end)
+    subject = f"Weekly Leasing Update — {period_label}"
+
+    draft, _ = EmailDraft.objects.update_or_create(
+        product=PRODUCT,
+        recipient_email=norm_email,
+        period_type="weekly",
+        period_start=period_start,
+        defaults={
+            "owner": rep_owner,
+            "subject": subject,
+            "body_html": assembled["body_html"],
+            "generated_note": "",
+            "period_end": period_end,
+            "status": "approved",
+            "sent_at": None,
+            "sent_by": None,
+        },
+    )
+
+    try:
+        result = send_draft(draft, request.user)
+        return JsonResponse({
+            "ok": True,
+            "message": "Email sent.",
+            "recipient": norm_email,
+            "draft_id": draft.pk,
+            "sendgrid_status": result.get("sendgrid_status"),
+        })
+    except (PermissionError, ValueError) as exc:
+        return JsonResponse({"ok": False, "message": str(exc)}, status=400)
+    except Exception as exc:
+        logger.exception(
+            "leasing_send_failed",
+            extra={"email": norm_email},
+        )
+        return JsonResponse(
+            {"ok": False, "message": f"Send failed: {exc}"}, status=500
+        )
+
+
+@require_POST
+def test_send_leasing_recipient(request, email):
+    """POST /api/reports/leasing-sends/recipients/{email}/test-send?week=YYYY-MM-DD"""
+    err = _require_access(request)
+    if err:
+        return err
+
+    period_start = _parse_week(request)
+    if not period_start:
+        return JsonResponse({"error": "week param required"}, status=400)
+
+    period_end = period_start + timedelta(days=6)
+    norm_email = _normalize_email(email)
+
+    try:
+        body = json.loads(request.body) if request.body else {}
+    except json.JSONDecodeError:
+        body = {}
+
+    test_to = body.get("to", "").strip() or request.user.email
+
+    assembled = assemble_owner_leasing_email(norm_email, period_start, period_end, period_type="weekly")
+
+    if assembled is None or not assembled["body_html"]:
+        return JsonResponse({
+            "ok": False,
+            "error": "No content to preview",
+        }, status=400)
+
+    import sendgrid as sg_module
+    from sendgrid.helpers.mail import Mail
+
+    period_label = _format_period_label("weekly", period_start, period_end)
+    subject = f"[TEST] Weekly Leasing Update — {period_label}"
+
+    message = Mail(
+        from_email=settings.COMMS_FROM_EMAIL,
+        to_emails=test_to,
+        subject=subject,
+        html_content=assembled["body_html"],
+    )
+
+    sg_client = sg_module.SendGridAPIClient(settings.SENDGRID_API_KEY)
+    try:
+        response = sg_client.send(message)
+    except Exception as exc:
+        logger.exception(
+            "leasing_test_send_failed",
+            extra={"email": norm_email, "test_to": test_to},
+        )
+        return JsonResponse(
+            {"ok": False, "message": f"Test send failed: {exc}"}, status=500
+        )
+
+    status_code = response.status_code
+    if status_code < 200 or status_code >= 300:
+        return JsonResponse(
+            {"ok": False, "message": f"SendGrid returned {status_code}"}, status=500
+        )
+
+    logger.info(
+        "leasing_test_send_ok",
+        extra={
+            "email": norm_email,
+            "test_to": test_to,
+            "sendgrid_status": status_code,
+        },
+    )
+
+    return JsonResponse({
+        "ok": True,
+        "message": f"Test email sent to {test_to}",
+        "sendgrid_status": status_code,
+    })
+
+
+@require_POST
+def send_all_leasing_ready(request):
+    """POST /api/reports/leasing-sends/send-all?week=YYYY-MM-DD"""
+    err = _require_access(request)
+    if err:
+        return err
+
+    period_start = _parse_week(request)
+    if not period_start:
+        return JsonResponse({"error": "week param required"}, status=400)
+
+    period_end = period_start + timedelta(days=6)
+
+    recipients = get_leasing_recipients_for_period(period_start, period_end, period_type="weekly")
+
+    sent = 0
+    failed = 0
+    skipped = 0
+
+    for recip in recipients:
+        if recip["is_sent"]:
+            skipped += 1
+            continue
+        if not recip["all_approved"]:
+            skipped += 1
+            continue
+
+        norm_email = recip["recipient_email"]
+
+        try:
+            assembled = assemble_owner_leasing_email(
+                norm_email, period_start, period_end, period_type="weekly"
+            )
+
+            if assembled is None or not assembled["body_html"]:
+                skipped += 1
+                continue
+
+            from core.models import Owner
+
+            rep_owner = Owner.objects.filter(pk=recip["owner_id"]).first()
+
+            if not rep_owner:
+                skipped += 1
+                continue
+
+            period_label = _format_period_label("weekly", period_start, period_end)
+            subject = f"Weekly Leasing Update — {period_label}"
+
+            draft, _ = EmailDraft.objects.update_or_create(
+                product=PRODUCT,
+                recipient_email=norm_email,
+                period_type="weekly",
+                period_start=period_start,
+                defaults={
+                    "owner": rep_owner,
+                    "subject": subject,
+                    "body_html": assembled["body_html"],
+                    "generated_note": "",
+                    "period_end": period_end,
+                    "status": "approved",
+                    "sent_at": None,
+                    "sent_by": None,
+                },
+            )
+
+            send_draft(draft, request.user)
+            sent += 1
+
+        except Exception:
+            logger.exception(
+                "leasing_send_all_failed",
+                extra={"email": norm_email},
+            )
+            failed += 1
+
+    return JsonResponse({"sent": sent, "failed": failed, "skipped": skipped})

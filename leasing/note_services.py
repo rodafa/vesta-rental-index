@@ -1117,6 +1117,7 @@ def generate_portfolio_leasing_note(
             "unit_snapshot": frozen,
             "status": "draft",
             "is_edited": False,
+            "edited_notes": {},
         },
     )
 

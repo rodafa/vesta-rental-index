@@ -8,6 +8,7 @@ from comms import maintenance_api as comms_maintenance_api
 from comms import portfolio_api as comms_portfolio_api
 from comms.views import distribution_page, maintenance_notes_page, monthly_notes_page
 from config.views import healthcheck
+from leasing import api as leasing_api
 
 urlpatterns = [
     path("healthz", healthcheck),
@@ -46,6 +47,11 @@ urlpatterns = [
     path("dashboard/leasing-notes/", include("leasing.dashboard_urls")),
     # Leasing — RentEngine webhook receiver
     path("api/webhooks/", include("leasing.urls")),
+    # Leasing notes API (Layer 1 authoring)
+    path("api/reports/leasing-notes", leasing_api.list_leasing_notes, name="leasing-notes-list-api"),
+    path("api/reports/leasing-notes/", include("leasing.api_urls")),
+    # Leasing sends API (Layer 2 assembled sends)
+    path("api/reports/leasing-sends/", include("leasing.sends_urls")),
     # Utilities grid
     path("dashboard/utilities/", include("utilities.urls")),
     # Slack — KeyBot inbound events
