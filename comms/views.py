@@ -47,6 +47,36 @@ def maintenance_notes_page(request):
 
 
 @login_required
+def leasing_notes_page(request):
+    """Serve the Weekly Leasing Notes dashboard page (v2)."""
+    if not request.user.can_access("leasing"):
+        return HttpResponseForbidden("Access denied.")
+
+    from datetime import date, timedelta
+
+    from leasing.periods import last_complete_week
+
+    week_param = request.GET.get("week")
+    if week_param:
+        try:
+            anchor = date.fromisoformat(week_param)
+            # Snap to containing Tuesday (Python weekday: Mon=0, Tue=1)
+            days_since_tue = (anchor.weekday() - 1) % 7
+            week_start = anchor - timedelta(days=days_since_tue)
+        except ValueError:
+            week_start, _ = last_complete_week()
+    else:
+        week_start, _ = last_complete_week()
+
+    week_end = week_start + timedelta(days=6)
+
+    return render(request, "comms/dashboard/leasing_notes.html", {
+        "default_week_start": week_start.isoformat(),
+        "default_week_end": week_end.isoformat(),
+    })
+
+
+@login_required
 def distribution_page(request):
     """Serve the Owner Distributions dashboard page."""
     if not request.user.can_access("owner_distributions"):
