@@ -73,6 +73,7 @@
   var activeRecipientEmail = null;
   var portfolioFilter = 'all';
   var sendFilter = 'all';
+  var dirty = false;
 
   // --- Period sync ---
   function syncInputs() {
@@ -186,6 +187,154 @@
     return null;
   }
 
+  // --- Unit card helpers ---
+
+  function fmtDelta(d) {
+    if (d == null) return '';
+    return (d > 0 ? '+' : '') + d;
+  }
+
+  function buildMetrics(ctx) {
+    var items = [
+      ['Leads', ctx.new_leads, ctx.new_leads_delta],
+      ['Scheduled', ctx.showings_scheduled, ctx.showings_scheduled_delta],
+      ['Completed', ctx.showings_completed, ctx.showings_completed_delta],
+      ['Canceled', ctx.showings_canceled, ctx.showings_canceled_delta],
+      ['Missed', ctx.showings_missed, ctx.showings_missed_delta],
+      ['Apps', ctx.applications_received, ctx.applications_received_delta]
+    ];
+    var parts = [];
+    items.forEach(function (m) {
+      var s = m[0] + ': ' + (m[1] != null ? m[1] : 0);
+      if (m[2] != null) s += ' (' + fmtDelta(m[2]) + ')';
+      parts.push(s);
+    });
+    return '<div class="wo-meta" style="margin-bottom:10px;">' + esc(parts.join(' \u00b7 ')) + '</div>';
+  }
+
+  function buildSinceListed(ctx) {
+    var sl = ctx.since_listed;
+    if (!sl || !Object.keys(sl).length) return '';
+    var label = ctx.since_listed_date_display
+      ? 'Since listed (' + esc(ctx.since_listed_date_display) + ')'
+      : 'Since listed';
+    var parts = [];
+    if (sl.leads != null) parts.push(sl.leads + ' lead' + (sl.leads === 1 ? '' : 's'));
+    if (sl.showings_scheduled != null) parts.push(sl.showings_scheduled + ' showing' + (sl.showings_scheduled === 1 ? '' : 's'));
+    if (sl.showings_completed != null) parts.push(sl.showings_completed + ' completed');
+    if (sl.applications_received != null) parts.push(sl.applications_received + ' app' + (sl.applications_received === 1 ? '' : 's'));
+    if (!parts.length) return '';
+    return '<div class="wo-meta" style="margin-bottom:10px;">' +
+      esc(label + ': ' + parts.join(' \u00b7 ')) + '</div>';
+  }
+
+  function buildApplications(apps) {
+    if (!apps || !apps.length) return '';
+    var rows = apps.map(function (a) {
+      return '<tr style="border-bottom:1px solid var(--line);">' +
+        '<td style="padding:4px 8px 4px 0;">' + esc(a.status) + '</td>' +
+        '<td style="padding:4px 8px;">' + esc(a.submitted_display || '\u2014') + '</td>' +
+        '<td style="padding:4px 8px;">' + (a.num_applicants != null ? a.num_applicants : '\u2014') + '</td></tr>';
+    }).join('');
+    return '<div class="wo-card"><div class="wo-label">Applications</div>' +
+      '<table style="width:100%;font-size:13px;border-collapse:collapse;margin-top:4px;">' +
+      '<thead><tr style="border-bottom:1px solid var(--line);text-align:left;">' +
+      '<th style="padding:4px 8px 4px 0;font-weight:600;color:var(--ink-soft);">Status</th>' +
+      '<th style="padding:4px 8px;font-weight:600;color:var(--ink-soft);">Submitted</th>' +
+      '<th style="padding:4px 8px;font-weight:600;color:var(--ink-soft);">Applicants</th>' +
+      '</tr></thead><tbody>' + rows + '</tbody></table></div>';
+  }
+
+  function buildPriceChanges(pcs) {
+    if (!pcs || !pcs.length) return '';
+    var rows = pcs.map(function (pc) {
+      var old_r = pc.old_rent != null ? '$' + pc.old_rent : '\u2014';
+      var new_r = pc.new_rent != null ? '$' + pc.new_rent : '\u2014';
+      return '<tr style="border-bottom:1px solid var(--line);">' +
+        '<td style="padding:4px 8px 4px 0;">' + esc(pc.date_display) + '</td>' +
+        '<td style="padding:4px 8px;">' + esc(old_r) + '</td>' +
+        '<td style="padding:4px 8px;">' + esc(new_r) + '</td></tr>';
+    }).join('');
+    return '<div class="wo-card"><div class="wo-label">Price Changes</div>' +
+      '<table style="width:100%;font-size:13px;border-collapse:collapse;margin-top:4px;">' +
+      '<thead><tr style="border-bottom:1px solid var(--line);text-align:left;">' +
+      '<th style="padding:4px 8px 4px 0;font-weight:600;color:var(--ink-soft);">Date</th>' +
+      '<th style="padding:4px 8px;font-weight:600;color:var(--ink-soft);">Old Rent</th>' +
+      '<th style="padding:4px 8px;font-weight:600;color:var(--ink-soft);">New Rent</th>' +
+      '</tr></thead><tbody>' + rows + '</tbody></table></div>';
+  }
+
+  function buildFeedback(fb) {
+    if (!fb || !fb.length) return '';
+    // Each entry is {feedback: str, date: str} from _dedup_feedback
+    var items = fb.map(function (f) {
+      return '<li style="padding:2px 0;">' + esc(f.feedback) +
+        (f.date ? ' <span style="color:var(--ink-faint);font-size:12px;">' + esc(f.date) + '</span>' : '') +
+        '</li>';
+    }).join('');
+    return '<div class="wo-card"><div class="wo-label">Showing Feedback</div>' +
+      '<ul style="margin:4px 0 0 16px;font-size:13px;color:var(--ink-soft);">' + items + '</ul></div>';
+  }
+
+  function buildUpcomingTours(tours) {
+    if (!tours || !tours.length) return '';
+    var items = tours.map(function (t) { return '<li style="padding:2px 0;">' + esc(t) + '</li>'; }).join('');
+    return '<div class="wo-card"><div class="wo-label">Upcoming Tours</div>' +
+      '<ul style="margin:4px 0 0 16px;font-size:13px;color:var(--ink-soft);">' + items + '</ul></div>';
+  }
+
+  function buildBenchmark(bm) {
+    if (!bm || !bm.bedrooms) return '';
+    var lines = [];
+    lines.push(bm.bedrooms + 'BR segment (' + bm.unit_count + ' units)');
+    lines.push('Leads/wk: this unit ' + bm.unit_leads_per_week + ' vs segment ' + bm.benchmark_leads_per_week);
+    lines.push('Showings/wk: this unit ' + bm.unit_showings_per_week + ' vs segment ' + bm.benchmark_showings_per_week);
+    if (bm.benchmark_avg_dom != null) lines.push('Segment avg DOM: ' + bm.benchmark_avg_dom);
+    return '<div class="wo-card"><div class="wo-label">Segment Benchmark</div>' +
+      '<div class="wo-meta" style="margin-top:4px;">' + esc(lines.join(' \u00b7 ')) + '</div></div>';
+  }
+
+  function buildMarket(mkt) {
+    if (!mkt || !mkt.beds) return '';
+    var lines = [];
+    var hdr = mkt.beds + 'BR, ' + mkt.radius_miles + '-mile radius';
+    if (mkt.our_rent) hdr += ' \u00b7 Our rent: $' + mkt.our_rent;
+    if (mkt.our_sqft) hdr += ' \u00b7 ' + mkt.our_sqft + ' sqft';
+    if (mkt.position) hdr += ' \u00b7 ' + mkt.position + ' median';
+    lines.push(hdr);
+    var avail = mkt.available_count + ' available';
+    if (mkt.available_median_rent) {
+      avail += ' (median $' + mkt.available_median_rent;
+      if (mkt.available_median_dom != null) avail += ', ' + mkt.available_median_dom + ' DOM';
+      avail += ')';
+    }
+    avail += ' \u00b7 ' + mkt.off_market_count + ' off-market';
+    if (mkt.off_market_median_rent) {
+      avail += ' (median $' + mkt.off_market_median_rent;
+      if (mkt.off_market_median_dom != null) avail += ', ' + mkt.off_market_median_dom + ' DOM';
+      avail += ')';
+    }
+    lines.push(avail);
+    // Period activity counts — omit any with count 0
+    var periodParts = [];
+    var co = mkt.came_off_market_in_period;
+    if (co && co.count) periodParts.push(co.count + ' came off market');
+    var nl = mkt.new_listings_in_period;
+    if (nl && nl.count) periodParts.push(nl.count + ' new listing' + (nl.count === 1 ? '' : 's'));
+    var pd = mkt.price_drops_in_period;
+    if (pd && pd.count) periodParts.push(pd.count + ' price drop' + (pd.count === 1 ? '' : 's'));
+    if (periodParts.length) lines.push('This period: ' + periodParts.join(' \u00b7 '));
+    if (mkt.apartment_context) {
+      var apt = mkt.apartment_context.available_count + ' apartments available';
+      if (mkt.apartment_context.median_rent) apt += ' (median $' + mkt.apartment_context.median_rent + ')';
+      lines.push(apt);
+    }
+    return '<div class="wo-card"><div class="wo-label">Market Facts</div>' +
+      '<div class="wo-meta" style="margin-top:4px;line-height:1.6;">' + lines.map(function (l) { return esc(l); }).join('<br>') + '</div></div>';
+  }
+
+  // --- Portfolio detail rendering ---
+
   function renderPortfolioDetail(n) {
     $('detail-placeholder').style.display = 'none';
     $('recipient-detail').classList.remove('show');
@@ -195,6 +344,7 @@
     $('note-addr').textContent = n.property_count + ' propert' + (n.property_count === 1 ? 'y' : 'ies');
     var ownerCount = n.owners ? n.owners.length : 0;
     var meta = formatWeek(periodStart, periodEnd) + ' \u00b7 ' + ownerCount + ' owner' + (ownerCount === 1 ? '' : 's');
+    if (n.is_edited) meta += ' \u00b7 Edited';
     if (n.approved_at && n.approved_by_name) {
       meta += ' \u00b7 Approved ' + new Date(n.approved_at).toLocaleDateString() + ' by ' + n.approved_by_name;
     }
@@ -207,23 +357,100 @@
     var warnEl = $('note-validation-warn');
     if (warnEl) { warnEl.style.display = 'none'; warnEl.textContent = ''; }
 
-    // Read-only HTML preview (editing is step 6)
-    $('detail-scroll').innerHTML =
-      '<div class="pf"><div class="block">' +
-      (n.notes_html || '<div class="wo-empty">No content for this note.</div>') +
-      '</div></div>';
+    var snapshot = n.unit_snapshot || {};
+    var contexts = snapshot.unit_contexts || [];
+    var aiResult = snapshot.ai_result || {};
+    var unitSummaries = aiResult.unit_summaries || {};
+    var editedNotes = n.edited_notes || {};
+    var recActions = n.recommended_actions || {};
+    var toneFlags = n.tone_flags || {};
 
+    if (!contexts.length) {
+      $('detail-scroll').innerHTML = '<div class="wo-empty">No units in this note.</div>';
+    } else {
+      var html = '';
+      contexts.forEach(function (ctx) {
+        var uid = String(ctx.unit_id);
+
+        // --- Header line ---
+        var hdr = esc(ctx.address || ('Unit ' + uid));
+        if (ctx.advertised_rent) hdr += ' \u00b7 $' + esc(ctx.advertised_rent);
+        if (ctx.rentengine_status) hdr += ' \u00b7 ' + esc(ctx.rentengine_status);
+        if (ctx.days_on_market != null) {
+          hdr += ' \u00b7 ' + ctx.days_on_market + ' DOM';
+          if (ctx.days_on_market_delta != null) hdr += ' (' + fmtDelta(ctx.days_on_market_delta) + ')';
+        }
+
+        // --- Metrics row ---
+        var metricsHtml = buildMetrics(ctx);
+
+        // --- Since-listed cumulative totals ---
+        var sinceListedHtml = buildSinceListed(ctx);
+
+        // --- Optional sections (omitted when empty) ---
+        var sectionsHtml = '';
+        sectionsHtml += buildApplications(ctx.applications);
+        sectionsHtml += buildPriceChanges(ctx.price_changes);
+        sectionsHtml += buildFeedback(ctx.feedback);
+        sectionsHtml += buildUpcomingTours(ctx.upcoming_tours);
+        sectionsHtml += buildBenchmark(ctx.segment_benchmark);
+        sectionsHtml += buildMarket(ctx.market);
+
+        // --- Tone flags ---
+        var flagsHtml = '';
+        var unitFlags = toneFlags[uid];
+        if (unitFlags && unitFlags.length) {
+          flagsHtml = '<div class="badge badge-warn" style="display:block;margin-bottom:8px;padding:8px 12px;border-radius:4px;font-size:12px;text-transform:none;letter-spacing:0;font-weight:400;">' +
+            '<strong>Tone flag:</strong> Banned phrase' + (unitFlags.length === 1 ? '' : 's') +
+            ' detected: ' + esc(unitFlags.join(', ')) + '. Edit before approving.</div>';
+        }
+
+        // --- Textareas ---
+        var noteVal = editedNotes[uid] || unitSummaries[uid] || '';
+        var actionVal = recActions[uid] || '';
+
+        html += '<div class="pf" data-uid="' + uid + '">' +
+          '<div class="block">' +
+            '<div class="block-label">' + hdr + '</div>' +
+            metricsHtml +
+            sinceListedHtml +
+            sectionsHtml +
+            flagsHtml +
+            '<div class="wo-card">' +
+              '<div class="wo-label">Recommended Action</div>' +
+              '<div class="wo-meta">Leave blank when there is no ask for the owner this week.</div>' +
+              '<textarea class="wo-summary" id="action_' + uid + '" data-uid="' + uid + '" data-field="action">' + esc(actionVal) + '</textarea>' +
+            '</div>' +
+            '<div class="wo-card">' +
+              '<div class="wo-label">Leasing Note</div>' +
+              '<textarea class="wo-summary" id="unit_' + uid + '" data-uid="' + uid + '" data-field="note" style="min-height:100px;">' + esc(noteVal) + '</textarea>' +
+            '</div>' +
+          '</div>' +
+        '</div>';
+      });
+      $('detail-scroll').innerHTML = html;
+    }
+
+    // Wire dirty tracking: each textarea stores its original value
+    var textareas = $('detail-scroll').querySelectorAll('textarea');
+    Array.prototype.forEach.call(textareas, function (ta) {
+      ta._orig = ta.value;
+      ta.addEventListener('input', function () { dirty = true; });
+    });
+
+    // Button visibility
     $('approve-btn').style.display = (n.status === 'draft') ? '' : 'none';
     $('unapprove-btn').style.display = (n.status === 'approved') ? '' : 'none';
     $('delete-btn').style.display = (n.status === 'draft') ? '' : 'none';
-    // Save and copy hidden — editing is step 6
-    $('save-btn').style.display = 'none';
-    $('copy-btn').style.display = 'none';
+    $('save-btn').style.display = '';
+    $('save-btn').disabled = false;
+    $('copy-btn').style.display = '';
   }
 
   function selectPortfolio(id) {
     activePortfolioId = id;
     activeRecipientEmail = null;
+    dirty = false;
     renderPortfolioList();
     var n = byPortfolioId(id);
     if (n) renderPortfolioDetail(n);
@@ -443,6 +670,64 @@
         return loadAll();
       })
       .catch(function (e) { toast('Delete failed: ' + e.message, 'warn'); });
+  });
+
+  $('save-btn').addEventListener('click', function () {
+    if (!activePortfolioId) return;
+    var edits = {};
+    var actions = {};
+    var noteEls = $('detail-scroll').querySelectorAll('textarea[data-field="note"]');
+    var actionEls = $('detail-scroll').querySelectorAll('textarea[data-field="action"]');
+    Array.prototype.forEach.call(noteEls, function (el) {
+      // Only send units whose text actually changed from the loaded value.
+      // Clearing a textarea to empty sends "" — the API treats that as
+      // "delete the override and revert to the AI text". This is intentional:
+      // the user is saying "I don't want a custom edit for this unit."
+      if (el.value !== el._orig) edits[el.getAttribute('data-uid')] = el.value;
+    });
+    Array.prototype.forEach.call(actionEls, function (el) {
+      if (el.value !== el._orig) actions[el.getAttribute('data-uid')] = el.value;
+    });
+    if (!Object.keys(edits).length && !Object.keys(actions).length) {
+      toast('No changes to save.'); return;
+    }
+    VestaAPI.put('/reports/leasing-notes/' + activePortfolioId, {
+      edits: edits,
+      recommended_actions: actions
+    })
+      .then(function () {
+        dirty = false;
+        toast('Saved.', 'ok');
+        // Full reload to update list badges + chips
+        return loadAll();
+      })
+      .catch(function (e) {
+        // On 422 the API returns {error, unmatched} and saves nothing.
+        // Surface the error in a toast and leave textareas as the user left them.
+        toast('Save failed: ' + (e.message || 'Unknown error'), 'warn');
+      });
+  });
+
+  $('copy-btn').addEventListener('click', function () {
+    var parts = [];
+    var cards = $('detail-scroll').querySelectorAll('.pf[data-uid]');
+    Array.prototype.forEach.call(cards, function (card) {
+      var label = card.querySelector('.block-label');
+      var noteEl = card.querySelector('textarea[data-field="note"]');
+      var actionEl = card.querySelector('textarea[data-field="action"]');
+      var heading = label ? label.textContent.trim() : '';
+      var note = noteEl ? noteEl.value.trim() : '';
+      var action = actionEl ? actionEl.value.trim() : '';
+      if (note || action) {
+        var block = heading ? heading + '\n' : '';
+        if (action) block += 'Action: ' + action + '\n';
+        if (note) block += note;
+        parts.push(block.trim());
+      }
+    });
+    if (parts.length) {
+      navigator.clipboard.writeText(parts.join('\n\n')).then(function () { toast('Copied to clipboard.', 'ok'); });
+    }
   });
 
   $('approve-all-btn').addEventListener('click', function () {

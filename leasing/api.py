@@ -55,7 +55,7 @@ from comms.services import (
 )
 from leasing.email_services import get_leasing_recipients_for_period
 from leasing.models import PortfolioLeasingNote
-from leasing.note_services import render_leasing_notes_html_from_snapshot
+from leasing.note_services import check_banned_phrases, render_leasing_notes_html_from_snapshot
 
 logger = logging.getLogger(__name__)
 
@@ -207,6 +207,23 @@ def _serialize_leasing_note(note):
 
     property_count = note.portfolio.properties.filter(is_active=True).count()
 
+    # Compute per-unit tone flags using the same text precedence as
+    # dashboard_views.py:307-308:
+    #   note_text   = edited_notes.get(uid) or unit_summaries.get(uid, "")
+    #   action_text = recommended_actions.get(uid, "")
+    snapshot = note.unit_snapshot or {}
+    unit_summaries = (snapshot.get("ai_result") or {}).get("unit_summaries", {})
+    edited_notes = note.edited_notes or {}
+    recommended_actions = note.recommended_actions or {}
+    tone_flags = {}
+    for ctx in snapshot.get("unit_contexts", []):
+        uid = str(ctx["unit_id"])
+        note_text = edited_notes.get(uid) or unit_summaries.get(uid, "")
+        action_text = recommended_actions.get(uid, "")
+        flags = check_banned_phrases(note_text) + check_banned_phrases(action_text)
+        if flags:
+            tone_flags[uid] = flags
+
     return {
         "id": note.pk,
         "portfolio_id": note.portfolio.pk,
@@ -222,6 +239,7 @@ def _serialize_leasing_note(note):
         "edited_notes": note.edited_notes,
         "recommended_actions": note.recommended_actions,
         "is_edited": note.is_edited,
+        "tone_flags": tone_flags,
         "owners": [
             {"id": o["pk"], "name": o["name"], "email": o["email"]}
             for o in owners
