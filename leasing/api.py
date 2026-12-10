@@ -66,6 +66,13 @@ _leasing_gen_lock = threading.Lock()
 _leasing_gen_started_at = None   # monotonic timestamp or None
 _LEASING_GEN_TTL = 1800          # seconds — auto-expire a stuck lock
 
+_leasing_gen_state = {
+    "phase": "idle",    # "idle" | "snapshots" | "notes"
+    "done": 0,
+    "total": 0,
+    "error": None,      # str or None
+}
+
 
 def _require_access(request):
     """Check login and role access. Returns JsonResponse on failure, None on success."""
@@ -457,6 +464,7 @@ def generate_leasing_notes_api(request):
         )
 
     is_dry_run = body.get("dry_run", False)
+    want_snapshots = body.get("build_snapshots", True)
 
     # Concurrency guard with TTL auto-expiry
     global _leasing_gen_started_at
@@ -484,9 +492,36 @@ def generate_leasing_notes_api(request):
 
     portfolios = list(portfolios)
 
+    # Initialise progress state before the thread starts so the first
+    # progress poll (up to 2.5 s later) already sees the correct phase.
+    _leasing_gen_state.update({
+        "phase": "snapshots" if want_snapshots else "notes",
+        "done": 0,
+        "total": 0 if want_snapshots else len(portfolios),
+        "error": None,
+    })
+
     def _run():
         global _leasing_gen_started_at
         try:
+            if want_snapshots:
+                try:
+                    from leasing.snapshot_services import build_leasing_snapshots
+                    build_leasing_snapshots(
+                        period_start, period_end,
+                        dry_run=is_dry_run,
+                    )
+                except Exception as exc:
+                    logger.exception("leasing_snapshot_phase_error")
+                    _leasing_gen_state["error"] = str(exc)
+                    return          # finally releases lock — do NOT proceed to notes
+
+            _leasing_gen_state.update({
+                "phase": "notes",
+                "done": 0,
+                "total": len(portfolios),
+                "error": None,
+            })
             for portfolio in portfolios:
                 try:
                     generate_portfolio_leasing_note(
@@ -498,9 +533,11 @@ def generate_leasing_notes_api(request):
                         "leasing_gen_portfolio_error",
                         extra={"portfolio_name": portfolio.name},
                     )
+                _leasing_gen_state["done"] += 1
         except Exception:
             logger.exception("leasing_gen_background_error")
         finally:
+            _leasing_gen_state["phase"] = "idle"
             _leasing_gen_started_at = None
 
     thread = threading.Thread(target=_run, daemon=True)
@@ -525,11 +562,27 @@ def leasing_generation_progress(request):
 
     portfolio_name = request.GET.get("portfolio_name", "").strip()
 
-    # Total: distinct portfolios with eligible units carrying a snapshot.
-    # Unlike maintenance (which uses get_portfolio_generation_scope().count()),
-    # leasing skips portfolios with no Available/Waitlist units that have a
-    # UnitLeasingSnapshot for the period, so all-active-portfolios would stall
-    # the progress bar short of 100%.
+    with _leasing_gen_lock:
+        running = (
+            _leasing_gen_started_at is not None
+            and (time.monotonic() - _leasing_gen_started_at) < _LEASING_GEN_TTL
+        )
+        gen_phase = _leasing_gen_state["phase"]
+        gen_done = _leasing_gen_state["done"]
+        gen_total = _leasing_gen_state["total"]
+        gen_error = _leasing_gen_state["error"]
+
+    # Active run — report from module state.
+    if running:
+        return JsonResponse({
+            "phase": gen_phase,
+            "generated": gen_done,
+            "total": gen_total,
+            "running": True,
+        })
+
+    # Idle — always compute DB-derived counts (unchanged behaviour).
+    # If a snapshot-phase error occurred, attach it as an extra key.
     from leasing.models import UnitLeasingSnapshot
 
     scope_qs = UnitLeasingSnapshot.objects.filter(
@@ -549,17 +602,10 @@ def leasing_generation_progress(request):
     total = scope_qs.values("unit__property__portfolio").distinct().count()
     generated = notes.count()
 
-    with _leasing_gen_lock:
-        running = (
-            _leasing_gen_started_at is not None
-            and (time.monotonic() - _leasing_gen_started_at) < _LEASING_GEN_TTL
-        )
-
-    return JsonResponse({
-        "generated": generated,
-        "total": total,
-        "running": running,
-    })
+    payload = {"generated": generated, "total": total, "running": False}
+    if gen_error:
+        payload["error"] = gen_error
+    return JsonResponse(payload)
 
 
 @require_POST

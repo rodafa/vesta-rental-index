@@ -1121,6 +1121,7 @@
     $('gen-rebuild-n').textContent = rebuild;
     $('gen-safe-n').textContent = safe;
     $('gen-modal-title').textContent = 'Generate leasing notes for ' + formatWeek(periodStart, periodEnd) + '?';
+    $('gen-scope-note').style.display = $('portfolio-name-input').value.trim() ? '' : 'none';
     $('gen-modal').classList.add('show');
   }
   function closeGenerateConfirm() { $('gen-modal').classList.remove('show'); }
@@ -1138,6 +1139,7 @@
       end_date: periodEnd,
       dry_run: $('dry-run-check').checked,
       portfolio_name: $('portfolio-name-input').value,
+      build_snapshots: $('build-snapshots-check').checked,
     })
       .then(function () { pollProgress(); })
       .catch(function (e) {
@@ -1154,10 +1156,27 @@
     var poll = setInterval(function () {
       VestaAPI.get(url)
         .then(function (d) {
-          var pct = d.total > 0 ? Math.round(d.generated / d.total * 100) : 0;
-          setStatus('running', d.generated + ' of ' + d.total + ' (' + pct + '%)');
-          updateProgressBar(pct);
-          if (!d.running || d.generated >= d.total) {
+          // Phase-1 failure — surface error and stop.
+          if (d.error) {
+            clearInterval(poll);
+            syncGenerateButton();
+            setStatus('error', 'Data refresh failed: ' + d.error);
+            hideProgressBar();
+            return;
+          }
+
+          var phase = d.phase || 'notes';
+
+          if (phase === 'snapshots') {
+            // Indeterminate — no per-unit count from snapshot_services events
+            setStatus('running', 'Refreshing leasing data\u2026');
+          } else {
+            var pct = d.total > 0 ? Math.round(d.generated / d.total * 100) : 0;
+            setStatus('running', 'Writing notes\u2026 ' + d.generated + ' of ' + d.total + ' (' + pct + '%)');
+            updateProgressBar(pct);
+          }
+
+          if (!d.running) {
             clearInterval(poll);
             syncGenerateButton();
             setStatus('done', d.generated > 0
