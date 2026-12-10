@@ -689,6 +689,9 @@
             '<span>' + r.portfolio_count + ' portfolio' + (r.portfolio_count === 1 ? '' : 's') + '</span>' +
             (gatingText ? '<span style="color:var(--orange)">&middot; waiting: ' + esc(gatingText) + '</span>' : '') +
           '</span>' +
+          '<span class="row-actions">' +
+            (r.all_approved && !r.is_sent && isStandardWeek() ? '<button class="btn btn-send btn-sm" data-act="send-recip" data-email="' + esc(r.recipient_email) + '">Send</button>' : '') +
+          '</span>' +
         '</div>' +
       '</div>';
     }).join('');
@@ -721,10 +724,42 @@
     $('recip-meta').textContent = formatWeek(periodStart, periodEnd) + ' \u00b7 ' +
       r.portfolio_count + ' portfolio' + (r.portfolio_count === 1 ? '' : 's');
 
-    // Placeholder — send preview is step 6
-    $('recip-scroll').innerHTML = '<div class="list-empty">Recipient preview coming soon.</div>';
-    $('recip-send-btn').disabled = true;
-    $('test-send-btn').disabled = true;
+    // Load assembled preview
+    $('recip-scroll').innerHTML = '<div class="list-empty">Loading preview...</div>';
+    var stdWeek = isStandardWeek();
+    $('recip-send-btn').disabled = !stdWeek || !r.all_approved || r.is_sent;
+    $('test-send-btn').disabled = !stdWeek;
+    $('recip-send-btn').title = stdWeek ? '' : WEEK_HINT;
+    $('test-send-btn').title = stdWeek ? '' : WEEK_HINT;
+
+    VestaAPI.get('/reports/leasing-sends/recipients/' + encodeURIComponent(r.recipient_email) + '/preview?week=' + weekTuesday())
+      .then(function (preview) {
+        var gating = (preview.portfolios || []).filter(function (p) { return p.status !== 'approved'; });
+        var gatingHtml = '';
+        if (gating.length > 0) {
+          gatingHtml = '<div class="pf" style="border-color:var(--orange)">' +
+            '<div class="block"><div class="block-label" style="color:var(--orange)">Gating portfolios</div>' +
+            '<ul class="gating-list">' +
+            gating.map(function (p) { return '<li>' + esc(p.name) + ' <span class="badge badge-' + p.status + '">' + p.status + '</span></li>'; }).join('') +
+            '</ul></div></div>';
+        }
+
+        var metaLine = '';
+        if (preview.unit_count != null) {
+          metaLine = '<div class="wo-meta" style="margin-bottom:8px;">' + preview.unit_count + ' unit' + (preview.unit_count === 1 ? '' : 's') + '</div>';
+        }
+
+        $('recip-scroll').innerHTML =
+          gatingHtml +
+          '<div class="assembled-preview">' +
+            '<h3>Email preview (as sent)</h3>' +
+            metaLine +
+            '<div class="assembled-section">' + (preview.body_html || '<em>No content</em>') + '</div>' +
+          '</div>';
+      })
+      .catch(function (e) {
+        $('recip-scroll').innerHTML = '<div class="list-empty">Error loading preview: ' + esc(e.message) + '</div>';
+      });
   }
 
   function selectRecipient(email) {
@@ -807,6 +842,10 @@
       if (action === 'unapprove') {
         var id = parseInt(act.getAttribute('data-id'), 10);
         unapproveNote(id);
+      }
+      if (action === 'send-recip') {
+        var email = act.getAttribute('data-email');
+        sendRecipient(email);
       }
       return;
     }
@@ -1001,6 +1040,71 @@
         return loadAll();
       })
       .catch(function (e) { toast('Delete all failed: ' + e.message, 'warn'); });
+  });
+
+  // --- Recipient send actions ---
+  function sendRecipient(email, resend) {
+    var wk = weekTuesday();
+    if (!wk) { toast(WEEK_HINT); return; }
+    setStatus('running', (resend ? 'Resending' : 'Sending') + ' to ' + email + '...');
+
+    var payload = resend ? { resend: true } : {};
+    VestaAPI.postAllowError('/reports/leasing-sends/recipients/' + encodeURIComponent(email) + '/send?week=' + wk, payload)
+      .then(function (result) {
+        if (result.ok) {
+          setStatus('done', 'Sent to ' + email + '.');
+          toast(result.data.message || 'Sent.', 'ok');
+          return loadAll();
+        }
+        // 409 with already_sent — confirm before resending
+        if (result.status === 409 && result.data.already_sent) {
+          setStatus('idle', 'Ready.');
+          var sentDate = result.data.sent_at ? new Date(result.data.sent_at).toLocaleString() : 'unknown date';
+          var msg = 'This email was already sent to ' + email + ' on ' + sentDate + '.\n\n' +
+            'Resending will overwrite the record of that first send.\n\nResend anyway?';
+          if (confirm(msg)) {
+            sendRecipient(email, true);
+          }
+          return;
+        }
+        setStatus('warn', 'Send failed.');
+        toast('Send failed: ' + (result.data.error || result.data.message || 'Unknown error'), 'warn');
+      })
+      .catch(function (e) {
+        setStatus('warn', 'Send failed.');
+        toast('Send failed: ' + e.message, 'warn');
+      });
+  }
+
+  $('recip-send-btn').addEventListener('click', function () {
+    if (activeRecipientEmail) sendRecipient(activeRecipientEmail);
+  });
+
+  $('test-send-btn').addEventListener('click', function () {
+    if (!activeRecipientEmail) return;
+    var wk = weekTuesday();
+    if (!wk) { toast(WEEK_HINT); return; }
+    setStatus('running', 'Sending test email...');
+    VestaAPI.post('/reports/leasing-sends/recipients/' + encodeURIComponent(activeRecipientEmail) + '/test-send?week=' + wk, {})
+      .then(function (r) {
+        setStatus('done', r.message || 'Test sent.');
+        toast(r.message || 'Test sent.', 'ok');
+      })
+      .catch(function (e) { setStatus('warn', 'Test send failed.'); toast('Test send failed: ' + e.message, 'warn'); });
+  });
+
+  $('send-all-ready-btn').addEventListener('click', function () {
+    var wk = weekTuesday();
+    if (!wk) { toast(WEEK_HINT); return; }
+    if (!confirm('Send to all ready recipients?')) return;
+    setStatus('running', 'Sending to all ready recipients...');
+    VestaAPI.post('/reports/leasing-sends/send-all?week=' + wk, {})
+      .then(function (r) {
+        setStatus('done', (r.sent || 0) + ' sent, ' + (r.failed || 0) + ' failed, ' + (r.skipped || 0) + ' skipped.');
+        toast((r.sent || 0) + ' email(s) sent.', 'ok');
+        return loadAll();
+      })
+      .catch(function (e) { setStatus('warn', 'Send all failed.'); toast('Send all failed: ' + e.message, 'warn'); });
   });
 
   // --- Generate ---

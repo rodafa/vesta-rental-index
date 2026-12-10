@@ -718,6 +718,45 @@ def send_leasing_recipient(request, email):
     period_end = period_start + timedelta(days=6)
     norm_email = _normalize_email(email)
 
+    # Parse optional request body (for resend flag)
+    try:
+        body = json.loads(request.body) if request.body else {}
+    except json.JSONDecodeError:
+        body = {}
+
+    # Resend guard — block duplicate send unless explicitly confirmed
+    existing_sent = EmailDraft.objects.filter(
+        product=PRODUCT,
+        recipient_email=norm_email,
+        period_type="weekly",
+        period_start=period_start,
+        status="sent",
+    ).first()
+
+    if existing_sent and not body.get("resend"):
+        return JsonResponse({
+            "ok": False,
+            "error": "Already sent to this recipient for this week",
+            "sent_at": existing_sent.sent_at.isoformat() if existing_sent.sent_at else None,
+            "already_sent": True,
+        }, status=409)
+
+    if existing_sent and body.get("resend"):
+        logger.warning(
+            "leasing_resend_superseding",
+            extra={
+                "recipient_email": norm_email,
+                "prior_sent_at": (
+                    existing_sent.sent_at.isoformat() if existing_sent.sent_at else None
+                ),
+                "prior_sent_by": (
+                    (existing_sent.sent_by.get_full_name() or existing_sent.sent_by.username)
+                    if existing_sent.sent_by_id else None
+                ),
+                "period_start": str(period_start),
+            },
+        )
+
     assembled = assemble_owner_leasing_email(norm_email, period_start, period_end, period_type="weekly")
 
     if assembled is None:

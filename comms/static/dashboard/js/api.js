@@ -41,6 +41,25 @@ const VestaAPI = (() => {
     return request(path, { method: 'POST', body: JSON.stringify(body) });
   }
 
+  // Like post(), but resolves with {status, ok, data} rather than throwing
+  // on a non-2xx response, so a caller can inspect an error body — e.g. a
+  // 409 carrying a confirm-to-override flag.
+  async function postAllowError(path, body) {
+    const url = `${BASE}${path}`;
+    const hdrs = { 'Content-Type': 'application/json' };
+    const csrf = getCookie('csrftoken');
+    if (csrf) hdrs['X-CSRFToken'] = csrf;
+    const resp = await fetch(url, {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: hdrs,
+      body: JSON.stringify(body),
+    });
+    let data = {};
+    try { data = await resp.json(); } catch (e) { /* non-JSON body */ }
+    return { status: resp.status, ok: resp.ok, data };
+  }
+
   function put(path, body) {
     return request(path, { method: 'PUT', body: JSON.stringify(body) });
   }
@@ -118,5 +137,5 @@ const VestaAPI = (() => {
     return el;
   }
 
-  return { get, post, put, delete: del, list, $, $dec, pct, num, dateStr, daysAgo, today, toast, render };
+  return { get, post, postAllowError, put, delete: del, list, $, $dec, pct, num, dateStr, daysAgo, today, toast, render };
 })();
