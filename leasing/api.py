@@ -701,7 +701,13 @@ def preview_leasing_recipient(request, email):
             "all_approved": False,
             "unit_count": 0,
         })
-    return JsonResponse(assembled)
+    return JsonResponse({
+        "owner_name": assembled.get("owner_name", ""),
+        "body_html": assembled.get("body_html", ""),
+        "portfolios": assembled.get("portfolios", []),
+        "all_approved": assembled.get("all_approved", False),
+        "unit_count": assembled.get("unit_count", 0),
+    })
 
 
 @require_POST

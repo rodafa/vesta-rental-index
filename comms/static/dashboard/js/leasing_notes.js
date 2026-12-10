@@ -727,9 +727,16 @@
     // Load assembled preview
     $('recip-scroll').innerHTML = '<div class="list-empty">Loading preview...</div>';
     var stdWeek = isStandardWeek();
-    $('recip-send-btn').disabled = !stdWeek || !r.all_approved || r.is_sent;
+    $('recip-send-btn').disabled = !stdWeek || !r.all_approved;
+    $('recip-send-btn').textContent = r.is_sent ? 'Resend' : 'Send';
     $('test-send-btn').disabled = !stdWeek;
-    $('recip-send-btn').title = stdWeek ? '' : WEEK_HINT;
+    if (!stdWeek) {
+      $('recip-send-btn').title = WEEK_HINT;
+    } else if (r.is_sent) {
+      $('recip-send-btn').title = 'This recipient was already sent \u2014 resending will overwrite the original record';
+    } else {
+      $('recip-send-btn').title = '';
+    }
     $('test-send-btn').title = stdWeek ? '' : WEEK_HINT;
 
     VestaAPI.get('/reports/leasing-sends/recipients/' + encodeURIComponent(r.recipient_email) + '/preview?week=' + weekTuesday())
