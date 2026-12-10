@@ -28,6 +28,12 @@
     $('status-text').textContent = msg;
   }
 
+  function formatShortDate(iso) {
+    if (!iso) return '\u2014';
+    var d = new Date(iso);
+    return d.toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' });
+  }
+
   // --- Period helpers ---
   var appEl = document.querySelector('.app');
   function formatWeek(start, end) {
@@ -74,6 +80,8 @@
   var portfolioFilter = 'all';
   var sendFilter = 'all';
   var dirty = false;
+  var priorWeeksCache = {};   // noteId -> prior-weeks response
+  var unitNotesCache = {};    // noteId -> unit-notes response (SPARSE)
 
   // --- Period sync ---
   function syncInputs() {
@@ -127,7 +135,23 @@
       .catch(function (e) { console.error('loadRecipients', e); recipients = []; });
   }
 
+  function loadPriorWeeks(noteId) {
+    if (priorWeeksCache[noteId]) return Promise.resolve(priorWeeksCache[noteId]);
+    return VestaAPI.get('/reports/leasing-notes/' + noteId + '/prior-weeks')
+      .then(function (data) { priorWeeksCache[noteId] = data; return data; })
+      .catch(function () { return []; });
+  }
+
+  function loadUnitNotes(noteId) {
+    if (unitNotesCache[noteId]) return Promise.resolve(unitNotesCache[noteId]);
+    return VestaAPI.get('/reports/leasing-notes/' + noteId + '/unit-notes')
+      .then(function (data) { unitNotesCache[noteId] = data; return data; })
+      .catch(function () { return {}; });
+  }
+
   function loadAll() {
+    priorWeeksCache = {};
+    unitNotesCache = {};
     return Promise.all([loadPortfolioNotes(), loadRecipients()]).then(renderCurrentTab);
   }
 
@@ -445,6 +469,167 @@
     $('save-btn').style.display = '';
     $('save-btn').disabled = false;
     $('copy-btn').style.display = '';
+
+    // Fetch prior-weeks and unit-notes in parallel, fill when ready.
+    // Caches keep this cheap — no refetch unless loadAll cleared them.
+    Promise.all([loadPriorWeeks(n.id), loadUnitNotes(n.id)]).then(function (r) {
+      if (activePortfolioId !== n.id) return;   // user switched away
+      renderPinnedBanner(n, r[1]);
+      renderUnitNoteSections(n, r[0], r[1]);
+    });
+  }
+
+  // --- Pinned banner + prior weeks + team notes ---
+
+  function renderPinnedBanner(n, unitNotesData) {
+    var old = document.getElementById('pinned-banner');
+    if (old) old.remove();
+
+    var snapshot = n.unit_snapshot || {};
+    var contexts = snapshot.unit_contexts || [];
+    var addrMap = {};
+    contexts.forEach(function (ctx) { addrMap[String(ctx.unit_id)] = ctx.address || ('Unit ' + ctx.unit_id); });
+
+    var pinned = [];
+    Object.keys(unitNotesData).forEach(function (uid) {
+      var bucket = unitNotesData[uid];
+      if (bucket.pinned && bucket.pinned.length) {
+        bucket.pinned.forEach(function (pn) {
+          pinned.push({ uid: uid, address: addrMap[uid] || ('Unit ' + uid), note: pn });
+        });
+      }
+    });
+
+    if (!pinned.length) return;
+
+    var html = '<div id="pinned-banner" class="wo-card" style="margin-bottom:12px;">' +
+      '<div class="wo-label">Pinned Notes</div>';
+    pinned.forEach(function (p) {
+      var pn = p.note;
+      var incl = pn.include_in_owner_email
+        ? ' &middot; <span style="color:var(--green);font-weight:600;">included in email</span>' : '';
+      html += '<div style="padding:6px 0;border-bottom:1px solid var(--line);">' +
+        '<div style="font-size:13px;"><strong>' + esc(p.address) + '</strong> &middot; ' +
+          esc(pn.author_name || '\u2014') + ' &middot; ' + esc(formatShortDate(pn.created_at)) + incl + '</div>' +
+        '<div style="font-size:13px;margin-top:2px;">' + esc(pn.body) + '</div>' +
+        '<div style="margin-top:4px;">' +
+          '<button class="btn btn-quiet btn-sm" data-unit-note-action="pin" data-unit-note-id="' + pn.id + '">Unpin</button> ' +
+          '<button class="btn btn-quiet btn-sm" data-unit-note-action="toggle-include" data-unit-note-id="' + pn.id + '">' +
+            (pn.include_in_owner_email ? 'Exclude from email' : 'Include in email') + '</button> ' +
+          '<button class="btn btn-quiet btn-sm" data-unit-note-action="archive" data-unit-note-id="' + pn.id + '">Archive</button>' +
+        '</div>' +
+      '</div>';
+    });
+    html += '</div>';
+
+    var scroll = $('detail-scroll');
+    scroll.insertAdjacentHTML('afterbegin', html);
+  }
+
+  function renderUnitNoteSections(n, priorWeeksData, unitNotesData) {
+    var snapshot = n.unit_snapshot || {};
+    var contexts = snapshot.unit_contexts || [];
+
+    contexts.forEach(function (ctx) {
+      var uid = String(ctx.unit_id);
+      var card = $('detail-scroll').querySelector('.pf[data-uid="' + uid + '"]');
+      if (!card) return;
+      var block = card.querySelector('.block');
+      if (!block) return;
+
+      // Remove old sections if present (for refresh after mutation)
+      var oldPrior = block.querySelector('.unit-prior-weeks');
+      if (oldPrior) oldPrior.remove();
+      var oldLog = block.querySelector('.unit-notes-log');
+      if (oldLog) oldLog.remove();
+
+      // Prior weeks for this unit
+      var priorHtml = buildUnitPriorWeeks(uid, priorWeeksData);
+      if (priorHtml) block.insertAdjacentHTML('beforeend', priorHtml);
+
+      // Notes log for this unit
+      var logHtml = buildUnitNotesLog(uid, n.id, unitNotesData);
+      block.insertAdjacentHTML('beforeend', logHtml);
+    });
+  }
+
+  function buildUnitPriorWeeks(uid, priorWeeksData) {
+    var weeks = [];
+    priorWeeksData.forEach(function (wk) {
+      var text = (wk.units || {})[uid];
+      if (text) weeks.push({ start: wk.period_start, end: wk.period_end, text: text });
+    });
+    if (!weeks.length) return '';
+
+    var html = '<div class="unit-prior-weeks wo-card">' +
+      '<div class="wo-label">Prior Weeks</div>';
+    weeks.forEach(function (wk, i) {
+      var label = formatWeek(wk.start, wk.end);
+      html += '<details' + (i === 0 ? ' open' : '') + '>' +
+        '<summary style="font-size:12px;font-weight:600;color:var(--ink-soft);cursor:pointer;padding:4px 0;">' + esc(label) + '</summary>' +
+        '<div style="font-size:13px;white-space:pre-wrap;padding:4px 0 8px;">' + esc(wk.text) + '</div>' +
+        '</details>';
+    });
+    html += '</div>';
+    return html;
+  }
+
+  function buildUnitNotesLog(uid, noteId, unitNotesData) {
+    var bucket = unitNotesData[uid] || {};   // SPARSE: may be absent
+    var notes = bucket.notes || [];
+
+    var html = '<div class="unit-notes-log wo-card">' +
+      '<div class="wo-label">Team Notes' + (notes.length ? ' (' + notes.length + ')' : '') + '</div>';
+
+    if (notes.length) {
+      notes.forEach(function (tn) {
+        var incl = tn.include_in_owner_email
+          ? ' &middot; <span style="color:var(--green);font-weight:600;">included in email</span>' : '';
+        html += '<div style="padding:6px 0;border-bottom:1px solid var(--line);">' +
+          '<div style="font-size:12px;color:var(--ink-soft);">' +
+            esc(tn.author_name || '\u2014') + ' &middot; ' + esc(formatShortDate(tn.created_at)) + incl + '</div>' +
+          '<div style="font-size:13px;margin-top:2px;">' + esc(tn.body) + '</div>' +
+          '<div style="margin-top:4px;">' +
+            '<button class="btn btn-quiet btn-sm" data-unit-note-action="pin" data-unit-note-id="' + tn.id + '">Pin</button> ' +
+            '<button class="btn btn-quiet btn-sm" data-unit-note-action="toggle-include" data-unit-note-id="' + tn.id + '">' +
+              (tn.include_in_owner_email ? 'Exclude from email' : 'Include in email') + '</button> ' +
+            '<span style="font-size:11px;color:var(--ink-faint);">Affects next generation, not this note.</span> ' +
+            '<button class="btn btn-quiet btn-sm" data-unit-note-action="archive" data-unit-note-id="' + tn.id + '">Archive</button>' +
+          '</div>' +
+        '</div>';
+      });
+    } else {
+      html += '<div style="font-size:12px;color:var(--ink-faint);padding:4px 0;">No team notes.</div>';
+    }
+
+    // Add-note form
+    html += '<div style="margin-top:8px;padding-top:8px;border-top:1px solid var(--line);">' +
+      '<textarea class="wo-summary" data-add-note-uid="' + uid + '" data-note-id="' + noteId + '" placeholder="Team note\u2026" style="min-height:40px;font-size:13px;"></textarea>' +
+      '<div style="margin-top:4px;display:flex;align-items:center;gap:8px;">' +
+        '<label style="font-size:12px;color:var(--ink-soft);"><input type="checkbox" data-add-pin-uid="' + uid + '"> Pin</label>' +
+        '<button class="btn btn-quiet btn-sm" data-add-note-submit="' + uid + '">Add Note</button>' +
+      '</div>' +
+    '</div>';
+
+    html += '</div>';
+    return html;
+  }
+
+  function refreshUnitNotesInPlace() {
+    if (!activePortfolioId) return;
+    var n = byPortfolioId(activePortfolioId);
+    if (!n) return;
+    // Invalidate cache so we re-fetch fresh data
+    delete unitNotesCache[n.id];
+    loadUnitNotes(n.id).then(function (unitNotesData) {
+      if (activePortfolioId !== n.id) return;
+      // Replace ONLY pinned-banner and unit-notes-log / unit-prior-weeks.
+      // Textareas (data-field="note", data-field="action") live inside
+      // .wo-card children that are NOT .unit-notes-log or .unit-prior-weeks.
+      renderPinnedBanner(n, unitNotesData);
+      var pw = priorWeeksCache[n.id] || [];
+      renderUnitNoteSections(n, pw, unitNotesData);
+    });
   }
 
   function selectPortfolio(id) {
@@ -727,6 +912,39 @@
     });
     if (parts.length) {
       navigator.clipboard.writeText(parts.join('\n\n')).then(function () { toast('Copied to clipboard.', 'ok'); });
+    }
+  });
+
+  // --- Unit note mutations (delegated on detail-scroll) ---
+  $('detail-scroll').addEventListener('click', function (e) {
+    var actionBtn = e.target.closest('[data-unit-note-action]');
+    if (actionBtn) {
+      var action = actionBtn.getAttribute('data-unit-note-action');
+      var unitNoteId = actionBtn.getAttribute('data-unit-note-id');
+      var url = '/reports/leasing-unit-notes/' + unitNoteId + '/' + action;
+      VestaAPI.post(url, {}).then(function () {
+        refreshUnitNotesInPlace();
+      }).catch(function (err) { toast(action + ' failed: ' + err.message, 'warn'); });
+      return;
+    }
+
+    var addBtn = e.target.closest('[data-add-note-submit]');
+    if (addBtn) {
+      var uid = addBtn.getAttribute('data-add-note-submit');
+      var ta = $('detail-scroll').querySelector('textarea[data-add-note-uid="' + uid + '"]');
+      var body = (ta ? ta.value : '').trim();
+      if (!body) { toast('Note body is required.', 'warn'); return; }
+      var pinCb = $('detail-scroll').querySelector('input[data-add-pin-uid="' + uid + '"]');
+      var isPinned = pinCb ? pinCb.checked : false;
+      VestaAPI.post('/reports/leasing-notes/' + activePortfolioId + '/unit-notes', {
+        unit_id: parseInt(uid, 10),
+        body: body,
+        is_pinned: isPinned
+      }).then(function () {
+        toast('Note added.', 'ok');
+        refreshUnitNotesInPlace();
+      }).catch(function (err) { toast('Add note failed: ' + err.message, 'warn'); });
+      return;
     }
   });
 
