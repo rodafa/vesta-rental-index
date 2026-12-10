@@ -53,6 +53,8 @@ urlpatterns = [
     path("api/reports/leasing-notes/", include("leasing.api_urls")),
     # Leasing sends API (Layer 2 assembled sends)
     path("api/reports/leasing-sends/", include("leasing.sends_urls")),
+    # Leasing per-UnitNote mutations
+    path("api/reports/leasing-unit-notes/", include("leasing.unit_notes_urls")),
     # Utilities grid
     path("dashboard/utilities/", include("utilities.urls")),
     # Slack — KeyBot inbound events

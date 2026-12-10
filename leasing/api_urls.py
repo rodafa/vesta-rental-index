@@ -19,4 +19,6 @@ urlpatterns = [
     path("<int:note_id>", api.leasing_note_detail, name="leasing-notes-detail-api"),
     path("<int:note_id>/approve", api.approve_leasing_note, name="leasing-notes-approve-api"),
     path("<int:note_id>/unapprove", api.unapprove_leasing_note, name="leasing-notes-unapprove"),
+    path("<int:note_id>/prior-weeks", api.prior_weeks, name="leasing-notes-prior-weeks"),
+    path("<int:note_id>/unit-notes", api.unit_notes, name="leasing-notes-unit-notes"),
 ]

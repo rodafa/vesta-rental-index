@@ -54,8 +54,9 @@ from comms.services import (
     send_draft,
 )
 from leasing.email_services import get_leasing_recipients_for_period
-from leasing.models import PortfolioLeasingNote
+from leasing.models import PortfolioLeasingNote, UnitNote
 from leasing.note_services import check_banned_phrases, render_leasing_notes_html_from_snapshot
+from leasing.selectors import get_prior_unit_notes
 
 logger = logging.getLogger(__name__)
 
@@ -949,3 +950,179 @@ def send_all_leasing_ready(request):
             failed += 1
 
     return JsonResponse({"sent": sent, "failed": failed, "skipped": skipped})
+
+
+# ---------------------------------------------------------------------------
+# Unit-level notes + prior-weeks endpoints
+# ---------------------------------------------------------------------------
+
+
+def _serialize_unit_note(un):
+    """Serialize a UnitNote for JSON responses."""
+    return {
+        "id": un.pk,
+        "body": un.body,
+        "author_name": (
+            (un.author.get_full_name() or un.author.username)
+            if un.author_id else None
+        ),
+        "is_pinned": un.is_pinned,
+        "include_in_owner_email": un.include_in_owner_email,
+        "created_at": un.created_at.isoformat() if un.created_at else None,
+    }
+
+
+@require_GET
+def prior_weeks(request, note_id):
+    """GET /api/reports/leasing-notes/{id}/prior-weeks"""
+    err = _require_access(request)
+    if err:
+        return err
+
+    try:
+        note = PortfolioLeasingNote.objects.get(pk=note_id)
+    except PortfolioLeasingNote.DoesNotExist:
+        return JsonResponse({"error": "Not found"}, status=404)
+
+    data = get_prior_unit_notes(note.portfolio_id, note.period_start)
+    return JsonResponse(data, safe=False)
+
+
+@require_http_methods(["GET", "POST"])
+def unit_notes(request, note_id):
+    """GET or POST /api/reports/leasing-notes/{id}/unit-notes
+
+    GET returns non-archived UnitNote rows for every unit in this note's
+    snapshot, bucketed into pinned and unpinned (mutually exclusive).
+
+    Response shape: {"<unit_id>": {"pinned": [...], "notes": [...]}}.
+    Only units that have at least one note appear as keys — a unit with
+    no notes is absent from the response entirely, not present with
+    empty arrays.
+
+    POST creates a new UnitNote for a unit in this note's snapshot.
+    """
+    err = _require_access(request)
+    if err:
+        return err
+
+    try:
+        note = PortfolioLeasingNote.objects.get(pk=note_id)
+    except PortfolioLeasingNote.DoesNotExist:
+        return JsonResponse({"error": "Not found"}, status=404)
+
+    snapshot = note.unit_snapshot or {}
+    unit_contexts = snapshot.get("unit_contexts", [])
+    snapshot_unit_ids = {ctx["unit_id"] for ctx in unit_contexts}
+
+    if request.method == "GET":
+        # Fetch non-archived notes for every unit in the snapshot.
+        # Bucketing mirrors dashboard_views.py:294-301 exactly:
+        #   if un.is_pinned:
+        #       pinned_notes_by_unit.setdefault(un.unit_id, []).append(un)
+        #   else:
+        #       unit_notes_map.setdefault(un.unit_id, []).append(un)
+        # Pinned and unpinned are MUTUALLY EXCLUSIVE.
+        result = {}
+        if snapshot_unit_ids:
+            for un in UnitNote.objects.filter(
+                unit_id__in=snapshot_unit_ids,
+                archived_at__isnull=True,
+            ).select_related("author"):
+                uid = str(un.unit_id)
+                bucket = result.setdefault(uid, {"pinned": [], "notes": []})
+                if un.is_pinned:
+                    bucket["pinned"].append(_serialize_unit_note(un))
+                else:
+                    bucket["notes"].append(_serialize_unit_note(un))
+
+        return JsonResponse(result)
+
+    # POST — add a new note
+    try:
+        body = json.loads(request.body)
+    except json.JSONDecodeError:
+        return JsonResponse({"error": "Invalid JSON"}, status=400)
+
+    unit_id = body.get("unit_id")
+    note_body = (body.get("body") or "").strip()
+
+    if not note_body:
+        return JsonResponse({"error": "body is required"}, status=400)
+
+    # Membership check — port of dashboard_views.py:765-776:
+    #   snapshot_unit_ids = {
+    #       ctx["unit_id"]
+    #       for ctx in (pln.unit_snapshot or {}).get("unit_contexts", [])
+    #   }
+    #   ...
+    #   if unit_id_int not in snapshot_unit_ids:
+    #       return HttpResponseForbidden("Unit does not belong to this note.")
+    try:
+        unit_id_int = int(unit_id)
+    except (ValueError, TypeError):
+        return JsonResponse({"error": "Invalid unit_id"}, status=400)
+
+    if unit_id_int not in snapshot_unit_ids:
+        return JsonResponse(
+            {"error": "Unit does not belong to this note"}, status=403
+        )
+
+    un = UnitNote.objects.create(
+        unit_id=unit_id_int,
+        author=request.user,
+        body=note_body,
+        is_pinned=bool(body.get("is_pinned")),
+    )
+    return JsonResponse(_serialize_unit_note(un), status=201)
+
+
+@require_POST
+def unit_note_pin_api(request, note_id):
+    """POST /api/reports/leasing-unit-notes/{note_id}/pin — toggle is_pinned."""
+    err = _require_access(request)
+    if err:
+        return err
+
+    try:
+        un = UnitNote.objects.select_related("author").get(pk=note_id)
+    except UnitNote.DoesNotExist:
+        return JsonResponse({"error": "Not found"}, status=404)
+
+    un.is_pinned = not un.is_pinned
+    un.save(update_fields=["is_pinned"])
+    return JsonResponse(_serialize_unit_note(un))
+
+
+@require_POST
+def unit_note_toggle_include_api(request, note_id):
+    """POST /api/reports/leasing-unit-notes/{note_id}/toggle-include."""
+    err = _require_access(request)
+    if err:
+        return err
+
+    try:
+        un = UnitNote.objects.select_related("author").get(pk=note_id)
+    except UnitNote.DoesNotExist:
+        return JsonResponse({"error": "Not found"}, status=404)
+
+    un.include_in_owner_email = not un.include_in_owner_email
+    un.save(update_fields=["include_in_owner_email"])
+    return JsonResponse(_serialize_unit_note(un))
+
+
+@require_POST
+def unit_note_archive_api(request, note_id):
+    """POST /api/reports/leasing-unit-notes/{note_id}/archive — soft delete."""
+    err = _require_access(request)
+    if err:
+        return err
+
+    try:
+        un = UnitNote.objects.select_related("author").get(pk=note_id)
+    except UnitNote.DoesNotExist:
+        return JsonResponse({"error": "Not found"}, status=404)
+
+    un.archived_at = timezone.now()
+    un.save(update_fields=["archived_at"])
+    return JsonResponse(_serialize_unit_note(un))

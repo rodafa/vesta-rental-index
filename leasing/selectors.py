@@ -464,3 +464,63 @@ def get_prior_weekly_notes(portfolio_id, current_period_start, limit=4):
         }
         for n in notes
     ]
+
+
+def get_prior_unit_notes(portfolio_id, current_period_start, limit=4):
+    """
+    Return per-unit text for the last *limit* approved weekly notes for the
+    same portfolio, excluding the current week.
+
+    Same filters as get_prior_weekly_notes (period_type="weekly",
+    status="approved", period_start__lt, order -period_start, limit) but
+    includes edited_notes and unit_snapshot so the caller can resolve
+    per-unit text.
+
+    Returns list[dict] ordered most-recent-first:
+        [{"period_start", "period_end", "is_edited",
+          "units": {"<unit_id>": "<text>"}}]
+
+    Text precedence per unit (same as _serialize_leasing_note and
+    dashboard_views.py:307):
+        edited_notes.get(uid) or ai_result.unit_summaries.get(uid, "")
+    Units with empty text are omitted.
+    """
+    from .models import PortfolioLeasingNote
+
+    notes = (
+        PortfolioLeasingNote.objects
+        .filter(
+            portfolio_id=portfolio_id,
+            period_type="weekly",
+            status="approved",
+            period_start__lt=current_period_start,
+        )
+        .order_by("-period_start")
+        .values(
+            "period_start", "period_end", "is_edited",
+            "edited_notes", "unit_snapshot",
+        )
+        [:limit]
+    )
+
+    result = []
+    for n in notes:
+        edited = n["edited_notes"] or {}
+        snapshot = n["unit_snapshot"] or {}
+        unit_summaries = (snapshot.get("ai_result") or {}).get("unit_summaries", {})
+
+        units = {}
+        for ctx in snapshot.get("unit_contexts", []):
+            uid = str(ctx["unit_id"])
+            text = edited.get(uid) or unit_summaries.get(uid, "")
+            if text:
+                units[uid] = text
+
+        result.append({
+            "period_start": n["period_start"],
+            "period_end": n["period_end"],
+            "is_edited": n["is_edited"],
+            "units": units,
+        })
+
+    return result
