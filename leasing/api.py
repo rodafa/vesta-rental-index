@@ -38,10 +38,10 @@ import copy
 import json
 import logging
 import threading
-import time
 from datetime import date, timedelta
 
 from django.conf import settings
+from django.db import IntegrityError, transaction
 from django.http import JsonResponse
 from django.utils import timezone
 from django.views.decorators.http import require_GET, require_POST, require_http_methods
@@ -54,7 +54,7 @@ from comms.services import (
     send_draft,
 )
 from leasing.email_services import get_leasing_recipients_for_period
-from leasing.models import PortfolioLeasingNote, UnitNote
+from leasing.models import LeasingGenerationRun, PortfolioLeasingNote, UnitNote
 from leasing.note_services import check_banned_phrases, render_leasing_notes_html_from_snapshot
 from leasing.selectors import get_prior_unit_notes
 
@@ -62,16 +62,7 @@ logger = logging.getLogger(__name__)
 
 PRODUCT = "leasing"
 
-_leasing_gen_lock = threading.Lock()
-_leasing_gen_started_at = None   # monotonic timestamp or None
 _LEASING_GEN_TTL = 1800          # seconds — auto-expire a stuck lock
-
-_leasing_gen_state = {
-    "phase": "idle",    # "idle" | "snapshots" | "notes"
-    "done": 0,
-    "total": 0,
-    "error": None,      # str or None
-}
 
 
 def _require_access(request):
@@ -466,20 +457,31 @@ def generate_leasing_notes_api(request):
     is_dry_run = body.get("dry_run", False)
     want_snapshots = body.get("build_snapshots", True)
 
-    # Concurrency guard with TTL auto-expiry
-    global _leasing_gen_started_at
-    with _leasing_gen_lock:
-        if _leasing_gen_started_at is not None:
-            elapsed = time.monotonic() - _leasing_gen_started_at
-            if elapsed < _LEASING_GEN_TTL:
-                return JsonResponse(
-                    {"ok": False, "error": "Generation already in progress"}, status=409
-                )
+    cutoff = timezone.now() - timedelta(seconds=_LEASING_GEN_TTL)
+
+    # Step 1 — expire abandoned runs (worker restart mid-run).
+    with transaction.atomic():
+        stale = (
+            LeasingGenerationRun.objects
+            .select_for_update()
+            .filter(finished_at__isnull=True, started_at__lt=cutoff)
+        )
+        for run in stale:
+            run.finished_at = timezone.now()
+            run.error = f"Expired after {_LEASING_GEN_TTL}s (worker restart)"
+            run.save(update_fields=["finished_at", "error"])
             logger.warning(
                 "leasing_gen_lock_expired",
-                extra={"elapsed_seconds": round(elapsed)},
+                extra={"run_id": run.pk, "started_at": run.started_at.isoformat()},
             )
-        _leasing_gen_started_at = time.monotonic()
+
+    # Step 2 — fast, friendly check for a live run.
+    if LeasingGenerationRun.objects.filter(
+        finished_at__isnull=True, started_at__gte=cutoff,
+    ).exists():
+        return JsonResponse(
+            {"ok": False, "error": "Generation already in progress"}, status=409,
+        )
 
     from comms.services import get_portfolio_generation_scope
     from leasing.note_services import generate_portfolio_leasing_note
@@ -492,17 +494,24 @@ def generate_leasing_notes_api(request):
 
     portfolios = list(portfolios)
 
-    # Initialise progress state before the thread starts so the first
-    # progress poll (up to 2.5 s later) already sees the correct phase.
-    _leasing_gen_state.update({
-        "phase": "snapshots" if want_snapshots else "notes",
-        "done": 0,
-        "total": 0 if want_snapshots else len(portfolios),
-        "error": None,
-    })
+    # Step 3 — create the run row. The partial unique constraint
+    # (uniq_active_leasing_generation_run) is the real guard: at most one row
+    # with finished_at NULL can exist. IntegrityError catches the race that
+    # step 2's exists() check cannot.
+    try:
+        with transaction.atomic():
+            gen_run = LeasingGenerationRun.objects.create(
+                period_start=period_start,
+                period_end=period_end,
+                phase="snapshots" if want_snapshots else "notes",
+                total=0 if want_snapshots else len(portfolios),
+            )
+    except IntegrityError:
+        return JsonResponse(
+            {"ok": False, "error": "Generation already in progress"}, status=409,
+        )
 
     def _run():
-        global _leasing_gen_started_at
         try:
             if want_snapshots:
                 try:
@@ -513,15 +522,16 @@ def generate_leasing_notes_api(request):
                     )
                 except Exception as exc:
                     logger.exception("leasing_snapshot_phase_error")
-                    _leasing_gen_state["error"] = str(exc)
-                    return          # finally releases lock — do NOT proceed to notes
+                    gen_run.error = str(exc)
+                    gen_run.save(update_fields=["error"])
+                    return          # finally sets finished_at
 
-            _leasing_gen_state.update({
-                "phase": "notes",
-                "done": 0,
-                "total": len(portfolios),
-                "error": None,
-            })
+            gen_run.phase = "notes"
+            gen_run.done = 0
+            gen_run.total = len(portfolios)
+            gen_run.error = ""
+            gen_run.save(update_fields=["phase", "done", "total", "error"])
+
             for portfolio in portfolios:
                 try:
                     generate_portfolio_leasing_note(
@@ -533,12 +543,16 @@ def generate_leasing_notes_api(request):
                         "leasing_gen_portfolio_error",
                         extra={"portfolio_name": portfolio.name},
                     )
-                _leasing_gen_state["done"] += 1
+                gen_run.done += 1
+                gen_run.save(update_fields=["done"])
+
+            gen_run.phase = "done"
+            gen_run.save(update_fields=["phase"])
         except Exception:
             logger.exception("leasing_gen_background_error")
         finally:
-            _leasing_gen_state["phase"] = "idle"
-            _leasing_gen_started_at = None
+            gen_run.finished_at = timezone.now()
+            gen_run.save(update_fields=["finished_at"])
 
     thread = threading.Thread(target=_run, daemon=True)
     thread.start()
@@ -562,27 +576,25 @@ def leasing_generation_progress(request):
 
     portfolio_name = request.GET.get("portfolio_name", "").strip()
 
-    with _leasing_gen_lock:
-        running = (
-            _leasing_gen_started_at is not None
-            and (time.monotonic() - _leasing_gen_started_at) < _LEASING_GEN_TTL
-        )
-        gen_phase = _leasing_gen_state["phase"]
-        gen_done = _leasing_gen_state["done"]
-        gen_total = _leasing_gen_state["total"]
-        gen_error = _leasing_gen_state["error"]
+    cutoff = timezone.now() - timedelta(seconds=_LEASING_GEN_TTL)
 
-    # Active run — report from module state.
-    if running:
+    latest_run = (
+        LeasingGenerationRun.objects
+        .filter(period_start=period_start, period_end=period_end)
+        .order_by("-started_at")
+        .first()
+    )
+
+    # Active run — report from the row.
+    if latest_run and latest_run.finished_at is None and latest_run.started_at >= cutoff:
         return JsonResponse({
-            "phase": gen_phase,
-            "generated": gen_done,
-            "total": gen_total,
+            "phase": latest_run.phase,
+            "generated": latest_run.done,
+            "total": latest_run.total,
             "running": True,
         })
 
     # Idle — always compute DB-derived counts (unchanged behaviour).
-    # If a snapshot-phase error occurred, attach it as an extra key.
     from leasing.models import UnitLeasingSnapshot
 
     scope_qs = UnitLeasingSnapshot.objects.filter(
@@ -603,8 +615,8 @@ def leasing_generation_progress(request):
     generated = notes.count()
 
     payload = {"generated": generated, "total": total, "running": False}
-    if gen_error:
-        payload["error"] = gen_error
+    if latest_run and latest_run.finished_at is not None and latest_run.error:
+        payload["error"] = latest_run.error
     return JsonResponse(payload)
 
 

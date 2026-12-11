@@ -548,3 +548,36 @@ class UnitNote(models.Model):
 
     def __str__(self):
         return f"UnitNote {self.pk}: unit {self.unit_id} ({self.created_at})"
+
+
+class LeasingGenerationRun(models.Model):
+    """Tracks a single leasing-note generation run for cross-worker visibility."""
+
+    PHASE_CHOICES = [
+        ("snapshots", "Snapshots"),
+        ("notes", "Notes"),
+        ("done", "Done"),
+    ]
+
+    period_start = models.DateField()
+    period_end = models.DateField()
+    phase = models.CharField(max_length=10, choices=PHASE_CHOICES, default="snapshots")
+    done = models.PositiveIntegerField(default=0)
+    total = models.PositiveIntegerField(default=0)
+    error = models.TextField(blank=True, default="")
+    lock_key = models.CharField(max_length=16, default="leasing", editable=False)
+    started_at = models.DateTimeField(auto_now_add=True, db_index=True)
+    finished_at = models.DateTimeField(null=True, blank=True, db_index=True)
+
+    class Meta:
+        ordering = ["-started_at"]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["lock_key"],
+                condition=models.Q(finished_at__isnull=True),
+                name="uniq_active_leasing_generation_run",
+            ),
+        ]
+
+    def __str__(self):
+        return f"LeasingGenerationRun {self.pk}: {self.period_start} ({self.phase})"
