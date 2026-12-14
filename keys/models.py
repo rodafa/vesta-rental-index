@@ -296,6 +296,9 @@ class PendingKeyChange(models.Model):
         ("retire", "Retire Tag"),
         ("mark_missing", "Mark Missing"),
         ("found", "Mark Found"),
+        ("add_key", "Add Key"),
+        ("edit_ring_notes", "Edit Ring Notes"),
+        ("add_note", "Add Note"),
     ]
 
     requester_slack_id = models.CharField(max_length=50)

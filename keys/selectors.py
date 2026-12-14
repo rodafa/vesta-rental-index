@@ -76,6 +76,19 @@ def _normalize_key_id(text: str) -> str | None:
     return f"{box}-{num:03d}"
 
 
+def _out_of_range_key_id(raw: str) -> str | None:
+    """If raw looks like a key-ID but number is outside 1–200, return the
+    formatted key_id string; otherwise return None."""
+    raw = raw.strip()
+    if not _KEY_ID_RE.fullmatch(raw):
+        return None
+    box = raw[0].upper()
+    num = int(re.search(r"\d+", raw).group())
+    if 1 <= num <= 200:
+        return None
+    return f"{box}-{num:03d}"
+
+
 _WHATS_OUT_RE = re.compile(
     r"what(?:'?s|\u2019s)?\s+out\b", re.IGNORECASE,
 )
@@ -156,8 +169,12 @@ def _parse_set_code_no_to(text: str) -> dict | None:
     return None
 
 
-# Command keywords that signal an attempted command
-_COMMAND_KEYWORDS = frozenset({"set", "assign", "retire", "missing", "found"})
+# Command keywords that signal an attempted command.
+# "ring", "note", "new" are NOT here — they use shape-aware checks
+# in parse_query so "Ring Rd" / "New Stock Rd" fall through to address.
+_COMMAND_KEYWORDS = frozenset({
+    "set", "assign", "retire", "missing", "found", "add",
+})
 
 _ASSIGN_RE = re.compile(
     r"assign\s+([ABab][\s\-]?\d{1,3})\s+to\s+(.+)", re.IGNORECASE,
@@ -171,6 +188,96 @@ _MARK_MISSING_RE = re.compile(
 _FOUND_RE = re.compile(
     r"found\s+([ABab][\s\-]?\d{1,3})\s*$", re.IGNORECASE,
 )
+
+# "add key B-150 to 78 Moody Ave" / "new key B-150 to 78 Moody Ave"
+# Only matches when a valid key-ID pattern follows the keyword.
+_ADD_KEY_RE = re.compile(
+    r"(?:add|new)\s+key\s+([ABab][\s\-]?\d{1,3})\s+to\s+(.+)",
+    re.IGNORECASE,
+)
+
+# "ring A-038 Schlage front" / "ring notes A-038 Schlage front"
+# Only matches when a valid key-ID pattern follows the keyword.
+_RING_RE = re.compile(
+    r"ring(?:\s+notes?)?\s+([ABab][\s\-]?\d{1,3})\s+(.+)",
+    re.IGNORECASE,
+)
+
+# "note 90 Moody Ave call tenant" — just captures everything after "note "
+_NOTE_CMD_RE = re.compile(r"note\s+(.+)", re.IGNORECASE)
+
+
+def _parse_add_key_tail(rest: str) -> dict:
+    """Parse everything after 'to' in an add-key command.
+
+    Format: ``<address>[, code <code>][, ring [notes] <ring>]``
+    Segments that don't start with ``code`` or ``ring`` are part of the address.
+    """
+    segments = [s.strip() for s in rest.split(",")]
+    address_parts: list[str] = []
+    code = None
+    ring_notes = None
+
+    for seg in segments:
+        if not seg:
+            continue
+        if re.match(r"code\s", seg, re.IGNORECASE) and code is None:
+            code = re.sub(r"^code\s+", "", seg, flags=re.IGNORECASE)
+        elif re.match(r"ring(?:\s+notes?)?\s", seg, re.IGNORECASE) and ring_notes is None:
+            ring_notes = re.sub(
+                r"^ring(?:\s+notes?)?\s+", "", seg, flags=re.IGNORECASE,
+            )
+        else:
+            address_parts.append(seg)
+
+    return {
+        "address": ", ".join(address_parts),
+        "code": code or None,
+        "ring_notes": ring_notes or None,
+    }
+
+
+def _parse_note(text: str) -> dict | None:
+    """Parse ``note <address> <text>`` using boundary detection.
+
+    After a recognised street suffix or unit-label + number, the
+    remaining tokens become the note text.  Same boundary approach
+    as ``_parse_set_code_no_to`` but accepts any text (not just
+    digit-starting tokens) after the boundary.
+
+    Returns ``{"address": ..., "text": ...}`` or ``None``.
+    """
+    m = _NOTE_CMD_RE.fullmatch(text)
+    if not m:
+        return None
+    rest = m.group(1).strip()
+    tokens = rest.split()
+    if len(tokens) < 2:
+        return None
+
+    boundary_seen = False
+    for i, tok in enumerate(tokens):
+        clean = tok.rstrip(".,").lower()
+        # Unit label: boundary is after label + its number
+        if _UNIT_LABEL_RE.match(clean):
+            if i + 1 < len(tokens):
+                boundary_seen = True
+                continue
+        # Previous was a unit label → this is its number
+        if i > 0 and _UNIT_LABEL_RE.match(tokens[i - 1].rstrip(".,").lower()):
+            boundary_seen = True
+            continue
+        # Street suffix is a boundary
+        if clean in _SUFFIX_SET_LOWER:
+            boundary_seen = True
+            continue
+        # After a boundary, everything from here onward is note text
+        if boundary_seen:
+            addr = " ".join(tokens[:i]).strip()
+            note_text = " ".join(tokens[i:]).strip()
+            if addr and note_text:
+                return {"address": addr, "text": note_text}
+    return None
 
 
 def parse_query(text: str) -> dict:
@@ -201,6 +308,9 @@ def parse_query(text: str) -> dict:
         key_id = _normalize_key_id(m.group(1).strip())
         if key_id:
             return {"type": "take", "value": key_id}
+        bad_kid = _out_of_range_key_id(m.group(1).strip())
+        if bad_kid:
+            return {"type": "key_range_error", "value": bad_kid}
 
     # "return A-038"
     m = _RETURN_RE.fullmatch(text)
@@ -208,6 +318,9 @@ def parse_query(text: str) -> dict:
         key_id = _normalize_key_id(m.group(1).strip())
         if key_id:
             return {"type": "return", "value": key_id}
+        bad_kid = _out_of_range_key_id(m.group(1).strip())
+        if bad_kid:
+            return {"type": "key_range_error", "value": bad_kid}
 
     # ── Update commands ───────────────────────────────────────────
 
@@ -233,6 +346,9 @@ def parse_query(text: str) -> dict:
                 "type": "assign",
                 "value": {"key_id": key_id, "address": m.group(2).strip()},
             }
+        bad_kid = _out_of_range_key_id(m.group(1).strip())
+        if bad_kid:
+            return {"type": "key_range_error", "value": bad_kid}
 
     # "retire A-038"
     m = _RETIRE_RE.fullmatch(text)
@@ -240,6 +356,9 @@ def parse_query(text: str) -> dict:
         key_id = _normalize_key_id(m.group(1).strip())
         if key_id:
             return {"type": "retire", "value": {"key_id": key_id}}
+        bad_kid = _out_of_range_key_id(m.group(1).strip())
+        if bad_kid:
+            return {"type": "key_range_error", "value": bad_kid}
 
     # "missing A-038" (bare "missing" → key_health, already matched above)
     m = _MARK_MISSING_RE.fullmatch(text)
@@ -247,6 +366,9 @@ def parse_query(text: str) -> dict:
         key_id = _normalize_key_id(m.group(1).strip())
         if key_id:
             return {"type": "mark_missing", "value": {"key_id": key_id}}
+        bad_kid = _out_of_range_key_id(m.group(1).strip())
+        if bad_kid:
+            return {"type": "key_range_error", "value": bad_kid}
 
     # "found A-038"
     m = _FOUND_RE.fullmatch(text)
@@ -254,11 +376,70 @@ def parse_query(text: str) -> dict:
         key_id = _normalize_key_id(m.group(1).strip())
         if key_id:
             return {"type": "found", "value": {"key_id": key_id}}
+        bad_kid = _out_of_range_key_id(m.group(1).strip())
+        if bad_kid:
+            return {"type": "key_range_error", "value": bad_kid}
+
+    # "add key B-150 to 78 Moody Ave" / "new key B-150 to 78 Moody Ave"
+    m = _ADD_KEY_RE.fullmatch(text)
+    if m:
+        key_id = _normalize_key_id(m.group(1).strip())
+        if key_id:
+            tail = _parse_add_key_tail(m.group(2).strip())
+            return {
+                "type": "add_key",
+                "value": {
+                    "key_id": key_id,
+                    "address": tail["address"],
+                    "code": tail.get("code"),
+                    "ring_notes": tail.get("ring_notes"),
+                },
+            }
+        bad_kid = _out_of_range_key_id(m.group(1).strip())
+        if bad_kid:
+            return {"type": "key_range_error", "value": bad_kid}
+
+    # "add key ..." / "new key ..." that didn't fully parse → bad_command
+    if re.match(r"(?:add|new)\s+key\b", text, re.IGNORECASE):
+        return {"type": "bad_command", "value": text.split()[0].lower()}
+
+    # "ring A-038 Schlage front" / "ring notes A-038 text"
+    m = _RING_RE.fullmatch(text)
+    if m:
+        key_id = _normalize_key_id(m.group(1).strip())
+        if key_id:
+            return {
+                "type": "edit_ring_notes",
+                "value": {"key_id": key_id, "ring_notes": m.group(2).strip()},
+            }
+        bad_kid = _out_of_range_key_id(m.group(1).strip())
+        if bad_kid:
+            return {"type": "key_range_error", "value": bad_kid}
+
+    # "ring" alone, "ring notes" alone, "ring A-038" (no text) → bad_command.
+    # But "Ring Rd" (no key-ID shape) falls through to address.
+    if re.fullmatch(
+        r"ring(?:\s+notes?)?\s*(?:[ABab][\s\-]?\d{1,3})?\s*",
+        text, re.IGNORECASE,
+    ):
+        return {"type": "bad_command", "value": "ring"}
+
+    # "note 90 Moody Ave call tenant before showing"
+    note_parsed = _parse_note(text)
+    if note_parsed:
+        return {"type": "add_note", "value": note_parsed}
+
+    # "note ..." where boundary detection failed → bad_command.
+    if re.match(r"note\b", text, re.IGNORECASE):
+        return {"type": "bad_command", "value": "note"}
 
     # Bare key ID
     key_id = _normalize_key_id(text)
     if key_id is not None:
         return {"type": "key_id", "value": key_id}
+    bad_kid = _out_of_range_key_id(text)
+    if bad_kid:
+        return {"type": "key_range_error", "value": bad_kid}
 
     # Bad command detection: starts with a known keyword but didn't match
     first_word = text.split()[0].lower() if text.split() else ""

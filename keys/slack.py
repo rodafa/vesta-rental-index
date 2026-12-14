@@ -11,7 +11,25 @@ from django.conf import settings
 
 logger = logging.getLogger(__name__)
 
-_MENTION_RE = re.compile(r"^<@U[A-Z0-9]+>\s*")
+_MENTION_RE = re.compile(r"<@U[A-Z0-9]+>")
+
+# Leading bullets / list markers stripped after mention removal.
+_LEADING_MARKER_RE = re.compile(
+    r"^(?:[•\-\*>]|\d+\.)\s*",
+)
+
+# Lead-in phrases stripped before address parsing.
+# Order matters: longer phrases first so they match before shorter prefixes.
+_LEAD_IN_RE = re.compile(
+    r"^(?:"
+    r"what(?:'s|'s|\u2019s|\s+is)\s+the\s+"
+    r"(?:lockbox(?:\s+code)?|code|key)\s+(?:for|at)"
+    r"|lockbox(?:\s+code)?\s+(?:for|at)"
+    r"|code\s+(?:for|at)"
+    r"|key\s+(?:for|at)"
+    r")\s+",
+    re.IGNORECASE,
+)
 
 
 def verify_slack_signature(
@@ -115,9 +133,20 @@ def _slack_api(method: str, payload: dict) -> dict:
 
 
 def strip_mention(text: str) -> str:
-    """Remove leading '<@Uxxxx>' bot mention, unescape Slack entities, strip whitespace."""
+    """Clean raw Slack mention text for KeyBot parsing.
+
+    1. Remove *all* ``<@Uxxxx>`` mentions (bot or other users) wherever
+       they appear — not just a leading mention.
+    2. Unescape Slack entities (``&amp;``, ``&lt;``, ``&gt;``).
+    3. Strip leading bullet / list markers (``•``, ``-``, ``*``, ``1.``, ``>``).
+    4. Strip lead-in phrases (``lockbox for``, ``code for``, etc.).
+    5. Final whitespace strip.
+    """
     text = _MENTION_RE.sub("", text)
     # Slack encodes &, <, > as entities; unescape before parsing.
     # Order matters: &amp; last so &amp;lt; becomes &lt; not <.
     text = text.replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&")
-    return text.strip()
+    text = text.strip()
+    text = _LEADING_MARKER_RE.sub("", text).strip()
+    text = _LEAD_IN_RE.sub("", text).strip()
+    return text

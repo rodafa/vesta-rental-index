@@ -12,6 +12,7 @@ from django.utils import timezone
 from django.views.decorators.csrf import csrf_exempt
 from django.views.decorators.http import require_POST
 
+from core.models import Property, Unit
 from keys.checkouts import checkout_tag, return_tag, snooze_reminder
 from keys.models import AccessNote, Checkout, PendingKeyChange, Tag
 from keys.replies import (
@@ -49,7 +50,10 @@ from keys.slack import (
     verify_slack_signature,
 )
 from keys.updates import (
+    apply_add_key,
+    apply_add_note,
     apply_assign,
+    apply_edit_ring_notes,
     apply_found,
     apply_mark_missing,
     apply_retire,
@@ -130,6 +134,13 @@ def slack_events(request):
                 elif parsed["type"] == "bad_command":
                     reply = _bad_command_usage(parsed["value"])
                     outcome, match_count = "bad_command", 0
+
+                elif parsed["type"] == "key_range_error":
+                    reply = (
+                        f"Key numbers run 1\u2013200 \u2014"
+                        f" {parsed['value']} isn\u2019t a valid hook."
+                    )
+                    outcome, match_count = "key_range_error", 0
 
                 elif parsed["type"] in _UPDATE_TYPES:
                     _handle_update(parsed, event, channel)
@@ -242,6 +253,7 @@ def _safe_reply(channel, text, thread_ts):
 
 _UPDATE_TYPES = frozenset({
     "set_code", "assign", "retire", "mark_missing", "found",
+    "add_key", "edit_ring_notes", "add_note",
 })
 
 _APPLY_DISPATCH = {
@@ -250,6 +262,9 @@ _APPLY_DISPATCH = {
     "retire": apply_retire,
     "mark_missing": apply_mark_missing,
     "found": apply_found,
+    "add_key": apply_add_key,
+    "edit_ring_notes": apply_edit_ring_notes,
+    "add_note": apply_add_note,
 }
 
 
@@ -261,7 +276,6 @@ def _confirm_text(pending: PendingKeyChange) -> str:
 
     if action == "set_code":
         # Resolve address from unit or property
-        from core.models import Property, Unit
         unit_id = payload.get("unit_id")
         if unit_id:
             try:
@@ -279,7 +293,6 @@ def _confirm_text(pending: PendingKeyChange) -> str:
     elif action == "assign":
         tag = Tag.objects.filter(pk=payload["tag_id"]).first()
         key_id = tag.key_id if tag else "unknown"
-        from core.models import Unit
         try:
             unit = Unit.objects.select_related("property").get(pk=payload["unit_id"])
             addr = unit.display_address
@@ -298,6 +311,49 @@ def _confirm_text(pending: PendingKeyChange) -> str:
         tag = Tag.objects.filter(pk=payload["tag_id"]).first()
         key_id = tag.key_id if tag else "unknown"
         return f"{key_id} marked found by {name}"
+    elif action == "add_key":
+        key_id = f"{payload['box']}-{payload['number']:03d}"
+        if payload.get("unit_id"):
+            try:
+                unit = Unit.objects.select_related("property").get(
+                    pk=payload["unit_id"],
+                )
+                addr = unit.display_address
+            except Unit.DoesNotExist:
+                addr = "unknown"
+        else:
+            try:
+                prop = Property.objects.get(pk=payload["property_id"])
+                addr = prop.address_line_1 or "unknown"
+            except Property.DoesNotExist:
+                addr = "unknown"
+        extras = []
+        if payload.get("code"):
+            extras.append("code")
+        if payload.get("ring_notes"):
+            extras.append("ring notes")
+        suffix = (" + " + " + ".join(extras)) if extras else ""
+        return f"{key_id} added to {addr}{suffix} by {name}"
+    elif action == "edit_ring_notes":
+        tag = Tag.objects.filter(pk=payload["tag_id"]).first()
+        key_id = tag.key_id if tag else "unknown"
+        return f"Ring notes updated for {key_id} by {name}"
+    elif action == "add_note":
+        if payload.get("unit_id"):
+            try:
+                unit = Unit.objects.select_related("property").get(
+                    pk=payload["unit_id"],
+                )
+                addr = unit.display_address
+            except Unit.DoesNotExist:
+                addr = "unknown"
+        else:
+            try:
+                prop = Property.objects.get(pk=payload["property_id"])
+                addr = prop.address_line_1 or "unknown"
+            except Property.DoesNotExist:
+                addr = "unknown"
+        return f"Note added to {addr} by {name}"
     return f"Done by {name}"
 
 
@@ -321,6 +377,23 @@ _BAD_COMMAND_USAGE = {
     "found": (
         "Usage: `found <key-ID>`\n"
         "Example: `found A-038`"
+    ),
+    "add": (
+        "Usage: `add key <key-ID> to <address>`\n"
+        "Example: `add key B-150 to 78 Moody Ave`\n"
+        "Optional: `add key B-150 to 78 Moody Ave, code 1776, ring 2 keys`"
+    ),
+    "new": (
+        "Usage: `new key <key-ID> to <address>`\n"
+        "Example: `new key B-150 to 78 Moody Ave`"
+    ),
+    "ring": (
+        "Usage: `ring <key-ID> <ring notes text>`\n"
+        "Example: `ring A-038 Schlage front / Kwikset back`"
+    ),
+    "note": (
+        "Usage: `note <address> <text>`\n"
+        "Example: `note 90 Moody Ave call tenant before showing`"
     ),
 }
 
@@ -445,6 +518,9 @@ def _handle_update(parsed: dict, event: dict, channel: str):
         "retire": _handle_retire,
         "mark_missing": _handle_mark_missing,
         "found": _handle_found,
+        "add_key": _handle_add_key,
+        "edit_ring_notes": _handle_edit_ring_notes,
+        "add_note": _handle_add_note,
     }.get(parsed["type"])
 
     if handler:
@@ -743,6 +819,233 @@ def _handle_found(value: dict, user_id: str, channel: str, thread_ts: str):
     logger.info(
         f"keybot_found_preview pending={pending.pk}"
         f" tag={key_id} by={user_id}"
+    )
+
+
+def _handle_add_key(value: dict, user_id: str, channel: str, thread_ts: str):
+    """Add key: check duplicate, resolve address, preview, create PendingKeyChange."""
+    key_id = value["key_id"]
+    address_text = value["address"]
+    code = value.get("code")
+    ring_notes = value.get("ring_notes")
+
+    # Refuse if key already exists — say where it is.
+    existing = find_tag_by_key_id(key_id)
+    if existing:
+        loc = _tag_location(existing)
+        post_message(
+            channel,
+            f"{key_id} already exists \u2014 currently at {loc}.",
+            thread_ts=thread_ts,
+        )
+        return
+
+    # Parse box / number from the canonical key_id.
+    box = key_id[0]
+    number = int(key_id.split("-")[1])
+
+    result = find_units(address_text)
+    units = result["units"]
+    if not units:
+        post_message(
+            channel, format_not_found(address_text), thread_ts=thread_ts,
+        )
+        return
+    if result.get("fuzzy"):
+        infos = [unit_key_info(u) for u in units[:5]]
+        reply = format_did_you_mean(address_text, infos, len(units))
+        post_message(channel, reply, thread_ts=thread_ts)
+        return
+
+    if len(units) > 1:
+        props = {u.property_id for u in units}
+        if len(props) == 1:
+            cleaned = address_text.strip()
+            _sn, _bn, unit_token = normalize_address(cleaned)
+            if not unit_token:
+                # Property-level key.
+                prop = units[0].property
+                display_name = get_display_name(user_id)
+                preview_parts = [
+                    f"Add *{key_id}* to *{prop.address_line_1}* (property-level)"
+                ]
+                if code:
+                    preview_parts.append(f"Code: `{code}`")
+                if ring_notes:
+                    preview_parts.append(f"Ring: {ring_notes}")
+                preview = "\n".join(preview_parts)
+                pending = PendingKeyChange.objects.create(
+                    requester_slack_id=user_id,
+                    requester_name=display_name,
+                    action="add_key",
+                    payload={
+                        "box": box,
+                        "number": number,
+                        "unit_id": None,
+                        "property_id": prop.pk,
+                        "code": code,
+                        "ring_notes": ring_notes,
+                    },
+                )
+                text, blocks = confirm_cancel_blocks(preview, pending.pk)
+                post_message(channel, text, thread_ts=thread_ts, blocks=blocks)
+                logger.info(
+                    f"keybot_add_key_preview pending={pending.pk}"
+                    f" tag={key_id} property={prop.pk} by={user_id}"
+                )
+                return
+        post_message(
+            channel,
+            f"Multiple matches for \"{address_text}\" \u2014 add a unit number.",
+            thread_ts=thread_ts,
+        )
+        return
+
+    unit = units[0]
+    prop = unit.property
+    display_name = get_display_name(user_id)
+
+    preview_parts = [f"Add *{key_id}* to *{unit.display_address}*"]
+    if code:
+        preview_parts.append(f"Code: `{code}`")
+    if ring_notes:
+        preview_parts.append(f"Ring: {ring_notes}")
+    preview = "\n".join(preview_parts)
+
+    pending = PendingKeyChange.objects.create(
+        requester_slack_id=user_id,
+        requester_name=display_name,
+        action="add_key",
+        payload={
+            "box": box,
+            "number": number,
+            "unit_id": unit.pk,
+            "property_id": prop.pk,
+            "code": code,
+            "ring_notes": ring_notes,
+        },
+    )
+    text, blocks = confirm_cancel_blocks(preview, pending.pk)
+    post_message(channel, text, thread_ts=thread_ts, blocks=blocks)
+    logger.info(
+        f"keybot_add_key_preview pending={pending.pk}"
+        f" tag={key_id} unit={unit.pk} by={user_id}"
+    )
+
+
+def _handle_edit_ring_notes(value: dict, user_id: str, channel: str, thread_ts: str):
+    """Ring notes: resolve tag, preview old → new, create PendingKeyChange."""
+    key_id = value["key_id"]
+    new_ring = value["ring_notes"]
+
+    tag = find_tag_by_key_id(key_id)
+    if tag is None:
+        post_message(
+            channel, format_not_found(key_id), thread_ts=thread_ts,
+        )
+        return
+    if tag.status == "retired":
+        post_message(
+            channel, f"{key_id} is retired.", thread_ts=thread_ts,
+        )
+        return
+
+    display_name = get_display_name(user_id)
+    old_ring = tag.ring_notes or "\u2014"
+    preview = (
+        f"Update ring notes for *{key_id}*\n"
+        f"Old: {old_ring}\n"
+        f"New: {new_ring}"
+    )
+    pending = PendingKeyChange.objects.create(
+        requester_slack_id=user_id,
+        requester_name=display_name,
+        action="edit_ring_notes",
+        payload={"tag_id": tag.pk, "ring_notes": new_ring},
+    )
+    text, blocks = confirm_cancel_blocks(preview, pending.pk)
+    post_message(channel, text, thread_ts=thread_ts, blocks=blocks)
+    logger.info(
+        f"keybot_ring_preview pending={pending.pk}"
+        f" tag={key_id} by={user_id}"
+    )
+
+
+def _handle_add_note(value: dict, user_id: str, channel: str, thread_ts: str):
+    """Add note: resolve address, preview, create PendingKeyChange."""
+    address_text = value["address"]
+    note_text = value["text"]
+
+    result = find_units(address_text)
+    units = result["units"]
+    if not units:
+        post_message(
+            channel, format_not_found(address_text), thread_ts=thread_ts,
+        )
+        return
+    if result.get("fuzzy"):
+        infos = [unit_key_info(u) for u in units[:5]]
+        reply = format_did_you_mean(address_text, infos, len(units))
+        post_message(channel, reply, thread_ts=thread_ts)
+        return
+    if len(units) > 1:
+        props = {u.property_id for u in units}
+        if len(props) == 1:
+            _, _, unit_token = normalize_address(address_text.strip())
+            if not unit_token:
+                # Property-level note.
+                prop = units[0].property
+                display_name = get_display_name(user_id)
+                preview = (
+                    f"Add note to *{prop.address_line_1}* (property-level):\n"
+                    f"{note_text}"
+                )
+                pending = PendingKeyChange.objects.create(
+                    requester_slack_id=user_id,
+                    requester_name=display_name,
+                    action="add_note",
+                    payload={
+                        "unit_id": None,
+                        "property_id": prop.pk,
+                        "text": note_text,
+                    },
+                )
+                text, blocks = confirm_cancel_blocks(preview, pending.pk)
+                post_message(channel, text, thread_ts=thread_ts, blocks=blocks)
+                logger.info(
+                    f"keybot_add_note_preview pending={pending.pk}"
+                    f" property={prop.pk} by={user_id}"
+                )
+                return
+        post_message(
+            channel,
+            f"Multiple matches for \"{address_text}\" \u2014 add a unit number.",
+            thread_ts=thread_ts,
+        )
+        return
+
+    unit = units[0]
+    prop = unit.property
+    display_name = get_display_name(user_id)
+    preview = (
+        f"Add note to *{unit.display_address}*:\n"
+        f"{note_text}"
+    )
+    pending = PendingKeyChange.objects.create(
+        requester_slack_id=user_id,
+        requester_name=display_name,
+        action="add_note",
+        payload={
+            "unit_id": unit.pk,
+            "property_id": prop.pk,
+            "text": note_text,
+        },
+    )
+    text, blocks = confirm_cancel_blocks(preview, pending.pk)
+    post_message(channel, text, thread_ts=thread_ts, blocks=blocks)
+    logger.info(
+        f"keybot_add_note_preview pending={pending.pk}"
+        f" unit={unit.pk} by={user_id}"
     )
 
 

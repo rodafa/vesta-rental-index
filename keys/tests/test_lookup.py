@@ -29,6 +29,7 @@ from keys.selectors import (
     tag_info,
     unit_key_info,
 )
+from keys.slack import strip_mention
 from keys.views import slack_events
 
 SIGNING_SECRET = "test_signing_secret_abc"
@@ -711,3 +712,209 @@ class FuzzyViewTests(_FuzzyFixture):
             slack_events(request)
         reply = mock_post.call_args[0][1]
         self.assertNotIn("&amp;amp;", reply)
+
+
+# ---------------------------------------------------------------------------
+# strip_mention: bullet stripping, lead-in removal, mid-text mention removal
+# ---------------------------------------------------------------------------
+
+
+class StripMentionTests(TestCase):
+
+    def test_leading_mention_removed(self):
+        self.assertEqual(strip_mention("<@U123BOT> hello"), "hello")
+
+    def test_mid_text_mention_removed(self):
+        """Non-bot mention mid-text is removed."""
+        self.assertEqual(
+            strip_mention("<@UBOT> • <@U0CKAEE1867> lockbox for 6 Dogwood"),
+            "6 Dogwood",
+        )
+
+    def test_bullet_stripped(self):
+        self.assertEqual(strip_mention("<@UBOT> • hello"), "hello")
+
+    def test_dash_bullet_stripped(self):
+        self.assertEqual(strip_mention("<@UBOT> - hello"), "hello")
+
+    def test_numbered_list_stripped(self):
+        self.assertEqual(strip_mention("<@UBOT> 1. hello"), "hello")
+
+    def test_gt_bullet_stripped(self):
+        self.assertEqual(strip_mention("<@UBOT> > hello"), "hello")
+
+    def test_lockbox_for_stripped(self):
+        self.assertEqual(
+            strip_mention("<@UBOT> lockbox for 6 Dogwood"),
+            "6 Dogwood",
+        )
+
+    def test_lockbox_code_for_stripped(self):
+        self.assertEqual(
+            strip_mention("<@UBOT> lockbox code for 28 Bass"),
+            "28 Bass",
+        )
+
+    def test_code_for_stripped(self):
+        self.assertEqual(
+            strip_mention("<@UBOT> code for 28 bass ln unit 1"),
+            "28 bass ln unit 1",
+        )
+
+    def test_key_for_stripped(self):
+        self.assertEqual(
+            strip_mention("<@UBOT> key for 28 Bass Lane"),
+            "28 Bass Lane",
+        )
+
+    def test_whats_the_lockbox_for_stripped(self):
+        self.assertEqual(
+            strip_mention("<@UBOT> what's the lockbox for 28 Bass"),
+            "28 Bass",
+        )
+
+    def test_what_is_the_code_for_stripped(self):
+        self.assertEqual(
+            strip_mention("<@UBOT> what is the code for 10 Elm"),
+            "10 Elm",
+        )
+
+    def test_lockbox_at_stripped(self):
+        self.assertEqual(
+            strip_mention("<@UBOT> lockbox at 6 Dogwood"),
+            "6 Dogwood",
+        )
+
+    def test_plain_address_unchanged(self):
+        """Plain address without lead-in is not altered."""
+        self.assertEqual(
+            strip_mention("<@UBOT> 28 Bass Lane Unit 1"),
+            "28 Bass Lane Unit 1",
+        )
+
+    def test_entities_still_unescaped(self):
+        self.assertEqual(
+            strip_mention("<@UBOT> test &amp; more"),
+            "test & more",
+        )
+
+    def test_curly_apostrophe_lead_in(self):
+        self.assertEqual(
+            strip_mention("<@UBOT> what\u2019s the lockbox for 28 Bass"),
+            "28 Bass",
+        )
+
+
+# ---------------------------------------------------------------------------
+# End-to-end: the exact failing message + lead-in through the view
+# ---------------------------------------------------------------------------
+
+
+@override_settings(
+    SLACK_SIGNING_SECRET=SIGNING_SECRET,
+    SLACK_BOT_TOKEN="xoxb-test-token",
+    KEYBOT_CHANNEL_ID=CHANNEL_ID,
+)
+class LeadInViewTests(_FallbackFixture):
+    """Lead-in phrases resolve the address correctly through slack_events."""
+
+    def _make_request(self, raw_text: str):
+        """Build a request where raw_text is the full event text (including mentions)."""
+        payload = {
+            "type": "event_callback",
+            "event": {
+                "type": "app_mention",
+                "channel": CHANNEL_ID,
+                "text": raw_text,
+                "ts": "1234567890.123456",
+            },
+        }
+        body = json.dumps(payload).encode()
+        ts, sig = _sign(body)
+        factory = RequestFactory()
+        return factory.post(
+            "/slack/keybot/events/",
+            data=body,
+            content_type="application/json",
+            HTTP_X_SLACK_REQUEST_TIMESTAMP=ts,
+            HTTP_X_SLACK_SIGNATURE=sig,
+        )
+
+    def test_exact_failing_message(self):
+        """'• <@U0CKAEE1867> lockbox for 6 Dogwood' resolves 6 Dogwood Court."""
+        request = self._make_request(
+            "<@UBOT> \u2022 <@U0CKAEE1867> lockbox for 6 Dogwood"
+        )
+        with patch("keys.views.post_message") as mock_post:
+            slack_events(request)
+        reply = mock_post.call_args[0][1]
+        # Should NOT be "No results". Should find Dogwood Court.
+        self.assertNotIn("No results", reply)
+        self.assertIn("6 Dogwood Court", reply)
+        # Must not echo raw Slack mention markup.
+        self.assertNotIn("<@U", reply)
+
+    def test_code_for_28_bass_ln_unit_1(self):
+        """'code for 28 bass ln unit 1' → not in this fixture, but parsed as address."""
+        # Uses the _FallbackFixture which doesn't have 28 Bass.
+        # Just verify parse_query sees it as an address, not a command.
+        result = parse_query("28 bass ln unit 1")
+        self.assertEqual(result["type"], "address")
+
+    def test_mention_in_middle_stripped(self):
+        """Non-bot mention mid-text is removed, address still resolves."""
+        request = self._make_request(
+            "<@UBOT> <@UALICE> 6 Dogwood"
+        )
+        with patch("keys.views.post_message") as mock_post:
+            slack_events(request)
+        reply = mock_post.call_args[0][1]
+        self.assertNotIn("No results", reply)
+        self.assertIn("6 Dogwood Court", reply)
+        self.assertNotIn("<@U", reply)
+
+
+# ---------------------------------------------------------------------------
+# Command-vs-address: keywords must not hijack address lookups
+# ---------------------------------------------------------------------------
+
+
+class CommandVsAddressTests(TestCase):
+    """Words like 'ring', 'new', 'note' must not hijack address lookups."""
+
+    def test_ring_rd_is_address(self):
+        result = parse_query("Ring Rd")
+        self.assertEqual(result["type"], "address")
+
+    def test_new_stock_rd_is_address(self):
+        result = parse_query("New Stock Rd")
+        self.assertEqual(result["type"], "address")
+
+    def test_note_alone_is_bad_command(self):
+        result = parse_query("note")
+        self.assertEqual(result["type"], "bad_command")
+
+    def test_add_alone_is_bad_command(self):
+        result = parse_query("add")
+        self.assertEqual(result["type"], "bad_command")
+
+    def test_ring_alone_is_bad_command(self):
+        result = parse_query("ring")
+        self.assertEqual(result["type"], "bad_command")
+
+    def test_new_alone_is_address(self):
+        """'new' alone → address (not in _COMMAND_KEYWORDS → address fallthrough)."""
+        result = parse_query("new")
+        self.assertEqual(result["type"], "address")
+
+    def test_key_id_out_of_range(self):
+        """'B-201' → key_range_error, not address or bad_command."""
+        result = parse_query("B-201")
+        self.assertEqual(result["type"], "key_range_error")
+        self.assertEqual(result["value"], "B-201")
+
+    def test_add_key_out_of_range_not_bad_command(self):
+        """Out-of-range key in add command → key_range_error, not bad_command."""
+        result = parse_query("add key A-500 to 10 Elm St")
+        self.assertEqual(result["type"], "key_range_error")
+        self.assertEqual(result["value"], "A-500")

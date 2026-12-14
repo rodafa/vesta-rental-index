@@ -276,6 +276,49 @@ def do_hide_note(*, note_id, actor_name, source_ref):
     return None
 
 
+def do_add_note(
+    *, unit_id, property_id, text, source, actor_name, source_ref,
+):
+    """Create an AccessNote labelled as a note (not a code).
+
+    Unit-level when unit_id is set; property-level otherwise.
+    Returns None on success, or an error message string on refusal.
+    """
+    today = timezone.now().astimezone(_ET).date()
+
+    if unit_id:
+        note = AccessNote.objects.create(
+            unit_id=unit_id,
+            source=source,
+            source_ref=source_ref,
+            text=text,
+            source_date=today,
+        )
+    else:
+        note = AccessNote.objects.create(
+            property_id=property_id,
+            source=source,
+            source_ref=source_ref,
+            text=text,
+            source_date=today,
+        )
+
+    KeyChange.objects.create(
+        unit_id=unit_id,
+        field="access_note",
+        new_value=str(note.pk),
+        changed_by=actor_name,
+        reason="add_note",
+        source_ref=source_ref,
+    )
+
+    logger.info(
+        f"add_note unit={unit_id} property={property_id}"
+        f" note={note.pk} by={actor_name} ref={source_ref}"
+    )
+    return None
+
+
 def do_edit_ring_notes(*, tag_id, ring_notes, actor_name, source_ref):
     """Update ring_notes on a tag.
 
@@ -358,6 +401,80 @@ def apply_found(pending: PendingKeyChange) -> str | None:
     payload = pending.payload
     return do_found(
         tag_id=payload["tag_id"],
+        actor_name=pending.requester_slack_id,
+        source_ref=str(pending.pk),
+    )
+
+
+def apply_add_key(pending: PendingKeyChange) -> str | None:
+    """Unpack a confirmed add_key PendingKeyChange and delegate.
+
+    Creates the tag, then optionally sets code and ring notes.
+    All-or-nothing: ``do_create_tag`` is the only step that can refuse
+    (duplicate key_id) and returns before any other writes.  Exceptions
+    from subsequent steps roll back the outer ``transaction.atomic()``.
+    """
+    payload = pending.payload
+    ref = str(pending.pk)
+    actor = pending.requester_slack_id
+
+    error = do_create_tag(
+        box=payload["box"],
+        number=payload["number"],
+        unit_id=payload.get("unit_id"),
+        property_id=payload.get("property_id"),
+        actor_name=actor,
+        source_ref=ref,
+    )
+    if error:
+        return error
+
+    if payload.get("code"):
+        error = do_set_code(
+            unit_id=payload.get("unit_id"),
+            property_id=payload["property_id"],
+            code=payload["code"],
+            source="keybot",
+            actor_name=actor,
+            source_ref=ref,
+        )
+        if error:
+            return error
+
+    if payload.get("ring_notes"):
+        key_id = f"{payload['box'].upper()}-{payload['number']:03d}"
+        tag = Tag.objects.get(key_id=key_id)
+        error = do_edit_ring_notes(
+            tag_id=tag.pk,
+            ring_notes=payload["ring_notes"],
+            actor_name=actor,
+            source_ref=ref,
+        )
+        if error:
+            return error
+
+    return None
+
+
+def apply_edit_ring_notes(pending: PendingKeyChange) -> str | None:
+    """Unpack a confirmed edit_ring_notes PendingKeyChange and delegate."""
+    payload = pending.payload
+    return do_edit_ring_notes(
+        tag_id=payload["tag_id"],
+        ring_notes=payload["ring_notes"],
+        actor_name=pending.requester_slack_id,
+        source_ref=str(pending.pk),
+    )
+
+
+def apply_add_note(pending: PendingKeyChange) -> str | None:
+    """Unpack a confirmed add_note PendingKeyChange and delegate."""
+    payload = pending.payload
+    return do_add_note(
+        unit_id=payload.get("unit_id"),
+        property_id=payload["property_id"],
+        text=payload["text"],
+        source="keybot",
         actor_name=pending.requester_slack_id,
         source_ref=str(pending.pk),
     )
