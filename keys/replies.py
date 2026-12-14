@@ -140,6 +140,12 @@ def format_tag(info: dict) -> str:
     return "\n".join(lines)
 
 
+def format_fuzzy_single(info: dict) -> str:
+    """'Did you mean ...?' prefix + full unit details for a single fuzzy match."""
+    addr = _display_address(info["address"], info["unit_number"])
+    return f"_Did you mean *{addr}*?_\n{format_unit(info)}"
+
+
 def format_not_found(query: str) -> str:
     """No results reply."""
     q = _escape(query[:80])

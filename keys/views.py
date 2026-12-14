@@ -18,6 +18,7 @@ from keys.replies import (
     confirm_cancel_blocks,
     format_checkout_ok,
     format_did_you_mean,
+    format_fuzzy_single,
     format_help,
     format_key_health,
     format_not_found,
@@ -153,6 +154,20 @@ def slack_events(request):
                     if not units:
                         reply = format_not_found(parsed["value"])
                         outcome = "not_found"
+                    elif result.get("fuzzy"):
+                        if len(units) == 1:
+                            info = unit_key_info(units[0])
+                            reply = format_fuzzy_single(info)
+                            all_tags = info["tags"] + info.get("property_tags", [])
+                            buttons = take_buttons(all_tags)
+                            blocks = lookup_blocks(reply, buttons)
+                            outcome = "fuzzy_match"
+                        else:
+                            infos = [unit_key_info(u) for u in units[:5]]
+                            reply = format_did_you_mean(
+                                parsed["value"], infos, len(units),
+                            )
+                            outcome = "fuzzy_multi"
                     elif exact:
                         if len(units) == 1:
                             info = unit_key_info(units[0])
@@ -448,6 +463,11 @@ def _handle_set_code(value: dict, user_id: str, channel: str, thread_ts: str):
             channel, format_not_found(address_text), thread_ts=thread_ts,
         )
         return
+    if result.get("fuzzy"):
+        infos = [unit_key_info(u) for u in units[:5]]
+        reply = format_did_you_mean(address_text, infos, len(units))
+        post_message(channel, reply, thread_ts=thread_ts)
+        return
     if len(units) > 1:
         # Multiple properties or multiple units — user must be more specific.
         # Check if all units share one property (multi-unit building).
@@ -553,6 +573,11 @@ def _handle_assign(value: dict, user_id: str, channel: str, thread_ts: str):
         post_message(
             channel, format_not_found(address_text), thread_ts=thread_ts,
         )
+        return
+    if result.get("fuzzy"):
+        infos = [unit_key_info(u) for u in units[:5]]
+        reply = format_did_you_mean(address_text, infos, len(units))
+        post_message(channel, reply, thread_ts=thread_ts)
         return
     if len(units) > 1:
         post_message(

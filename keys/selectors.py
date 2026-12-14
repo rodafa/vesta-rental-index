@@ -3,6 +3,7 @@
 import logging
 import re
 import zoneinfo
+from difflib import SequenceMatcher
 from datetime import timedelta
 
 from django.db.models import Count, Exists, F, OuterRef, Q
@@ -299,12 +300,34 @@ def find_units_by_street(base_name: str, index: dict) -> list:
     return matches
 
 
+def _fuzzy_find_units(base_name: str, street_number: str, index: dict) -> list:
+    """Last-resort fuzzy match on base_name for entries with matching street_number.
+
+    Uses difflib.SequenceMatcher; threshold ratio >= 0.8.
+    Returns up to 5 candidate units, sorted by similarity (best first).
+    """
+    scored = []
+    for (num, base), units in index.items():
+        if num != street_number:
+            continue
+        ratio = SequenceMatcher(None, base_name, base).ratio()
+        if ratio >= 0.8:
+            scored.append((ratio, base, units))
+    scored.sort(key=lambda x: -x[0])
+    result = []
+    for _, _, units in scored:
+        result.extend(units)
+        if len(result) >= 5:
+            break
+    return result[:5]
+
+
 def find_units(query_text: str) -> dict:
-    """Address lookup → {"units": [...], "exact": bool, "narrowed_by_token": bool}."""
+    """Address lookup → {"units": [...], "exact": bool, "narrowed_by_token": bool, "fuzzy": bool}."""
     cleaned = _strip_filler(query_text)
     street_number, base_name, unit_token = normalize_address(cleaned)
     if not base_name:
-        return {"units": [], "exact": True, "narrowed_by_token": False}
+        return {"units": [], "exact": True, "narrowed_by_token": False, "fuzzy": False}
 
     db_units = list(
         Unit.objects.filter(rentvine_id__isnull=False)
@@ -317,7 +340,7 @@ def find_units(query_text: str) -> dict:
         candidates = index.get((street_number, base_name), [])
         if candidates:
             units, by_token = _narrow_by_token(candidates, unit_token)
-            return {"units": units, "exact": True, "narrowed_by_token": by_token}
+            return {"units": units, "exact": True, "narrowed_by_token": by_token, "fuzzy": False}
         # No exact (number, base) match.
         # Check if the street number matches a unit number on that street
         # (e.g. "293 Cosmos" → unit 293 at 297 Cosmos Drive).
@@ -327,14 +350,22 @@ def find_units(query_text: str) -> dict:
             if normalize_unit_token(u.unit_number) == street_number
         ]
         if unit_num_match:
-            return {"units": unit_num_match, "exact": True, "narrowed_by_token": False}
+            return {"units": unit_num_match, "exact": True, "narrowed_by_token": False, "fuzzy": False}
 
     # --- street-name fallback ---
     candidates = find_units_by_street(base_name, index)
-    if not candidates:
-        return {"units": [], "exact": False, "narrowed_by_token": False}
-    units, by_token = _narrow_by_token(candidates, unit_token)
-    return {"units": units, "exact": False, "narrowed_by_token": by_token}
+    if candidates:
+        units, by_token = _narrow_by_token(candidates, unit_token)
+        return {"units": units, "exact": False, "narrowed_by_token": by_token, "fuzzy": False}
+
+    # --- fuzzy last resort (requires a street number) ---
+    if street_number:
+        fuzzy = _fuzzy_find_units(base_name, street_number, index)
+        if fuzzy:
+            units, by_token = _narrow_by_token(fuzzy, unit_token)
+            return {"units": units, "exact": False, "narrowed_by_token": by_token, "fuzzy": True}
+
+    return {"units": [], "exact": False, "narrowed_by_token": False, "fuzzy": False}
 
 
 def find_tag_by_key_id(text: str):

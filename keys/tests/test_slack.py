@@ -177,3 +177,14 @@ class StripMentionTests(TestCase):
 
     def test_no_mention_unchanged(self):
         self.assertEqual(strip_mention("just text"), "just text")
+
+    def test_unescape_amp(self):
+        self.assertEqual(strip_mention("80&amp; Monterey"), "80& Monterey")
+
+    def test_unescape_angle_brackets(self):
+        self.assertEqual(strip_mention("&lt;tag&gt;"), "<tag>")
+
+    def test_unescape_with_mention(self):
+        self.assertEqual(
+            strip_mention("<@U123ABC> test &amp; more"), "test & more",
+        )

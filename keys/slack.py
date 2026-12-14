@@ -115,5 +115,9 @@ def _slack_api(method: str, payload: dict) -> dict:
 
 
 def strip_mention(text: str) -> str:
-    """Remove leading '<@Uxxxx>' bot mention and surrounding whitespace."""
-    return _MENTION_RE.sub("", text).strip()
+    """Remove leading '<@Uxxxx>' bot mention, unescape Slack entities, strip whitespace."""
+    text = _MENTION_RE.sub("", text)
+    # Slack encodes &, <, > as entities; unescape before parsing.
+    # Order matters: &amp; last so &amp;lt; becomes &lt; not <.
+    text = text.replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&")
+    return text.strip()

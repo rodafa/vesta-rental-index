@@ -11,7 +11,7 @@ from unittest.mock import patch
 from django.test import RequestFactory, TestCase, override_settings
 
 from core.models import Property, Unit
-from keys.models import AccessNote, Tag
+from keys.models import AccessNote, PendingKeyChange, Tag
 from keys.replies import (
     _display_address,
     format_did_you_mean,
@@ -553,3 +553,161 @@ class ManyUnitsTests(_ManyUnitsFixture):
         reply = mock_post.call_args[0][1]
         self.assertIn("5 more", reply)
         self.assertIn("No exact match", reply)
+
+
+# ---------------------------------------------------------------------------
+# Fuzzy matching fixtures and tests
+# ---------------------------------------------------------------------------
+
+class _FuzzyFixture(TestCase):
+    """809 Monterey Court (single, tag B-047) + two Birch* streets at 200."""
+
+    @classmethod
+    def setUpTestData(cls):
+        cls.monterey_prop = Property.objects.create(
+            name="809 Monterey Court",
+            address_line_1="809 Monterey Court",
+            city="Asheville",
+            state="NC",
+            postal_code="28801",
+            rentvine_id=9400,
+        )
+        cls.monterey_unit = Unit.objects.create(
+            property=cls.monterey_prop,
+            address_line_1="809 Monterey Court",
+            unit_number="",
+            rentvine_id=9401,
+            is_active=True,
+            rentengine_status="Available",
+        )
+        cls.tag_b047 = Tag.objects.create(
+            box="B", number=47, unit=cls.monterey_unit,
+            ring_notes="front door",
+        )
+
+        cls.birchwood_prop = Property.objects.create(
+            name="200 Birchwood Lane",
+            address_line_1="200 Birchwood Lane",
+            city="Asheville",
+            state="NC",
+            postal_code="28801",
+            rentvine_id=9410,
+        )
+        cls.birchwood_unit = Unit.objects.create(
+            property=cls.birchwood_prop,
+            address_line_1="200 Birchwood Lane",
+            unit_number="",
+            rentvine_id=9411,
+        )
+
+        cls.birchwald_prop = Property.objects.create(
+            name="200 Birchwald Court",
+            address_line_1="200 Birchwald Court",
+            city="Asheville",
+            state="NC",
+            postal_code="28801",
+            rentvine_id=9420,
+        )
+        cls.birchwald_unit = Unit.objects.create(
+            property=cls.birchwald_prop,
+            address_line_1="200 Birchwald Court",
+            unit_number="",
+            rentvine_id=9421,
+        )
+
+
+class FuzzySelectorTests(_FuzzyFixture):
+
+    def test_fuzzy_single_match(self):
+        """'809 Monterrey ct' fuzzy-matches 809 Monterey Court."""
+        result = find_units("809 Monterrey ct")
+        self.assertTrue(result["fuzzy"])
+        self.assertEqual(len(result["units"]), 1)
+        self.assertEqual(result["units"][0].pk, self.monterey_unit.pk)
+
+    def test_fuzzy_multi_match(self):
+        """'200 Birchwod' fuzzy-matches both Birchwood and Birchwald."""
+        result = find_units("200 Birchwod")
+        self.assertTrue(result["fuzzy"])
+        self.assertEqual(len(result["units"]), 2)
+        pks = {u.pk for u in result["units"]}
+        self.assertEqual(pks, {self.birchwood_unit.pk, self.birchwald_unit.pk})
+
+    def test_exact_wins_over_fuzzy(self):
+        """'809 Monterey Court' returns exact, not fuzzy."""
+        result = find_units("809 Monterey Court")
+        self.assertTrue(result["exact"])
+        self.assertFalse(result["fuzzy"])
+        self.assertEqual(len(result["units"]), 1)
+        self.assertEqual(result["units"][0].pk, self.monterey_unit.pk)
+
+
+@override_settings(
+    SLACK_SIGNING_SECRET=SIGNING_SECRET,
+    SLACK_BOT_TOKEN="xoxb-test-token",
+    KEYBOT_CHANNEL_ID=CHANNEL_ID,
+    KEYBOT_EDITORS={"U_EDITOR"},
+)
+class FuzzyViewTests(_FuzzyFixture):
+
+    def test_fuzzy_single_reply_has_details(self):
+        """'809 Monterrey ct' → Did you mean + full details + B-047."""
+        request = _make_mention_request("809 Monterrey ct")
+        with patch("keys.views.post_message") as mock_post:
+            slack_events(request)
+        reply = mock_post.call_args[0][1]
+        self.assertIn("Did you mean", reply)
+        self.assertIn("809 Monterey Court", reply)
+        self.assertIn("B-047", reply)
+
+    def test_fuzzy_single_has_buttons(self):
+        """Single fuzzy match includes Take/Return buttons in blocks."""
+        request = _make_mention_request("809 Monterrey ct")
+        with patch("keys.views.post_message") as mock_post:
+            slack_events(request)
+        kwargs = mock_post.call_args[1]
+        blocks = kwargs.get("blocks")
+        self.assertIsNotNone(blocks)
+        action_block = [b for b in blocks if b["type"] == "actions"]
+        self.assertTrue(len(action_block) > 0)
+
+    def test_fuzzy_multi_reply_lists_options(self):
+        """'200 Birchwod' → Did you mean list with both addresses."""
+        request = _make_mention_request("200 Birchwod")
+        with patch("keys.views.post_message") as mock_post:
+            slack_events(request)
+        reply = mock_post.call_args[0][1]
+        self.assertIn("Did you mean", reply)
+        self.assertIn("200 Birchwood Lane", reply)
+        self.assertIn("200 Birchwald Court", reply)
+
+    def test_set_code_fuzzy_no_change(self):
+        """'set code 809 monterrey ct to 1234' → no PendingKeyChange, did-you-mean."""
+        before = PendingKeyChange.objects.count()
+        request = _make_mention_request("set code 809 monterrey ct to 1234")
+        event_payload = json.loads(request.body)
+        event_payload["event"]["user"] = "U_EDITOR"
+        body = json.dumps(event_payload).encode()
+        ts, sig = _sign(body)
+        factory = RequestFactory()
+        request = factory.post(
+            "/slack/keybot/events/",
+            data=body,
+            content_type="application/json",
+            HTTP_X_SLACK_REQUEST_TIMESTAMP=ts,
+            HTTP_X_SLACK_SIGNATURE=sig,
+        )
+        with patch("keys.views.post_message") as mock_post:
+            slack_events(request)
+        reply = mock_post.call_args[0][1]
+        self.assertIn("Did you mean", reply)
+        self.assertIn("809 Monterey Court", reply)
+        self.assertEqual(PendingKeyChange.objects.count(), before)
+
+    def test_slack_entities_no_double_encode(self):
+        """&amp; in incoming text is unescaped; reply has no double-encoded entities."""
+        request = _make_mention_request("80&amp; Monterey")
+        with patch("keys.views.post_message") as mock_post:
+            slack_events(request)
+        reply = mock_post.call_args[0][1]
+        self.assertNotIn("&amp;amp;", reply)
