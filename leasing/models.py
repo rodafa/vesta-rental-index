@@ -581,3 +581,14 @@ class LeasingGenerationRun(models.Model):
 
     def __str__(self):
         return f"LeasingGenerationRun {self.pk}: {self.period_start} ({self.phase})"
+
+
+from .application_models import (  # noqa: E402
+    ApplicationGroup,
+    Applicant,
+    Scorecard,
+    ScorecardLine,
+    ReferenceCheck,
+    Pet,
+    ApplicationNote,
+)
