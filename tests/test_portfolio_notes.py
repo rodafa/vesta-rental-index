@@ -1852,3 +1852,34 @@ class TestQuietTemplate:
 
         note = PortfolioMonthlyNote.objects.get(portfolio=p, period_start=PERIOD_START)
         assert note.status == "draft"
+
+
+# ---------------------------------------------------------------------------
+# Mason sweep infrastructure test
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.mason_unavailable
+@patch("comms.services._call_anthropic")
+@patch("comms.services.build_portfolio_section")
+@patch("integrations.leadsimple.client.fetch_tasks", return_value=[])
+@patch("integrations.leadsimple.client.fetch_processes", return_value=[])
+def test_mason_unavailable_passes_none_sweep(
+    mock_fetch_proc, mock_fetch_tasks, mock_build, mock_ai,
+    portfolios, statements,
+):
+    """When Mason API is unavailable, build_portfolio_section receives
+    mason_sweep=None (comms/services.py:2743), producing mason_available=False."""
+    mock_build.return_value = _quiet_section(
+        portfolios[0].name, "123 Main St",
+    )
+    mock_build.return_value["mason_available"] = False
+    mock_ai.return_value = ({"intro": "AI note.", "process_summaries": {}}, None)
+
+    generate_portfolio_notes(
+        Portfolio.objects.filter(pk=portfolios[0].pk),
+        PERIOD_START, PERIOD_END,
+    )
+
+    mock_build.assert_called_once()
+    assert mock_build.call_args.kwargs["mason_sweep"] is None

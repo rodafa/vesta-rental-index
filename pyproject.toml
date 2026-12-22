@@ -23,7 +23,10 @@ dev = [
 ]
 
 [tool.pytest.ini_options]
-DJANGO_SETTINGS_MODULE = "config.settings.dev"
+DJANGO_SETTINGS_MODULE = "config.settings.test"
 pythonpath = ["."]
 testpaths = ["tests", "accounts", "core", "integrations", "maintenance", "comms", "accounting", "keys"]
 norecursedirs = ["_salvage", ".venv", ".git", "node_modules"]
+markers = [
+    "mason_unavailable: simulate Mason API unavailability (sweep raises ConnectionError)",
+]
