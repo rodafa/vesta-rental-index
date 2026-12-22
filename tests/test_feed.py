@@ -644,14 +644,14 @@ def test_price_change_event():
         }],
     }]
     events = from_leasing_snapshots(snaps, "2026-11-01", "2026-11-30")
-    price = [e for e in events if e.kind == "price_change"]
+    price = [e for e in events if e.kind == "listing_price_change"]
     assert len(price) == 1
     ev = price[0]
     assert ev.date == "2026-11-18"
-    assert ev.fact_text == "rent adjusted from $1,850 to $1,795"
+    assert ev.fact_text == "listing price lowered from $1,850 to $1,795"
     assert ev.state == "done"
     assert ev.source == "leasing"
-    assert ev.key == "leasing:145:price_change:2026-11-18"
+    assert ev.key == "leasing:145:listing_price_change:2026-11-18"
     assert ev.address == "90 Moody Avenue"
     assert ev.unit_number == "Unit #2"
 
@@ -683,7 +683,7 @@ def test_price_change_deduped_across_weeks():
         }],
     }
     events = from_leasing_snapshots([snap_a, snap_b], "2026-11-01", "2026-11-30")
-    assert len([e for e in events if e.kind == "price_change"]) == 1
+    assert len([e for e in events if e.kind == "listing_price_change"]) == 1
 
 
 def test_two_price_changes_two_events():
@@ -702,7 +702,7 @@ def test_two_price_changes_two_events():
         }],
     }]
     events = from_leasing_snapshots(snaps, "2026-11-01", "2026-11-30")
-    price = [e for e in events if e.kind == "price_change"]
+    price = [e for e in events if e.kind == "listing_price_change"]
     assert len(price) == 2
     assert price[0].date == "2026-11-15"
     assert price[1].date == "2026-11-18"
@@ -1391,18 +1391,29 @@ def test_mason_fact_with_text_index():
 
 
 def test_mason_fact_fallback_to_category():
-    """from_mason_fact with empty text_index falls back to category text."""
+    """from_mason_fact with empty text_index and empty description falls back to category."""
     fact = _mason_open_fact(
         work_order_number="99999",
         category="plumbing",
+        description="",
     )
     ev = from_mason_fact(fact, "open", text_index={})
     assert "plumbing work" in ev.fact_text
-    assert "Broken window" not in ev.fact_text  # raw description absent
 
 
-def test_mason_fact_never_contains_raw_description():
-    """from_mason_fact output never contains the raw description field."""
+def test_mason_fact_description_preferred_over_category():
+    """from_mason_fact prefers sanitized description over category when no title."""
+    fact = _mason_open_fact(
+        work_order_number="99999",
+        category="plumbing",
+        # description="Broken window" from _mason_open_fact base
+    )
+    ev = from_mason_fact(fact, "open", text_index={})
+    assert "Broken window" in ev.fact_text
+
+
+def test_mason_fact_never_contains_raw_description_when_title_exists():
+    """When text_index has a title, the raw description never leaks."""
     sentinel = "SENTINEL_RAW_DESCRIPTION_DO_NOT_LEAK"
     fact = _mason_completed_fact(
         description=sentinel,
@@ -1458,6 +1469,7 @@ def test_mason_fact_category_general_maintenance():
     fact = _mason_open_fact(
         work_order_number="99999",
         category="general_maintenance",
+        description="",
     )
     ev = from_mason_fact(fact, "open", text_index={})
     assert "general maintenance work" in ev.fact_text
@@ -1827,7 +1839,7 @@ def test_leasing_price_change_carries_unit_id():
         }],
     }]
     events = from_leasing_snapshots(snaps, "2026-11-01", "2026-11-30")
-    price = [e for e in events if e.kind == "price_change"]
+    price = [e for e in events if e.kind == "listing_price_change"]
     assert len(price) == 1
     assert price[0].unit_id == 145
 
@@ -2406,3 +2418,209 @@ def test_scheduled_date_has_passed_helper():
     assert _scheduled_date_has_passed(ev_past, None) is False
     # Same day: not past
     assert _scheduled_date_has_passed(ev_past, "2026-12-05") is False
+
+
+# =====================================================================
+# Fix 2: listing_price_change kind + directional fact_text
+# =====================================================================
+
+def test_listing_price_change_kind_and_lowered():
+    """Price drop produces kind=listing_price_change and 'lowered' text."""
+    snaps = [{
+        "period_start": "2026-11-17", "period_end": "2026-11-23",
+        "unit_contexts": [{
+            "unit_id": 145,
+            "address": "90 Moody Avenue - Unit #2",
+            "advertised_rent": "1795.00", "days_on_market": 4,
+            "rentengine_status": "Available",
+            "price_changes": [
+                {"old_rent": "1850.00", "new_rent": "1795.00", "date_display": "Nov 18"},
+            ],
+            "since_listed": {}, "since_listed_date_display": None,
+            "upcoming_tours": [],
+        }],
+    }]
+    events = from_leasing_snapshots(snaps, "2026-11-01", "2026-11-30")
+    price = [e for e in events if e.kind == "listing_price_change"]
+    assert len(price) == 1
+    ev = price[0]
+    assert ev.fact_text == "listing price lowered from $1,850 to $1,795"
+    assert ev.source == "leasing"
+    assert ev.key == "leasing:145:listing_price_change:2026-11-18"
+
+
+def test_listing_price_change_raised():
+    """Price increase produces 'raised' text."""
+    snaps = [{
+        "period_start": "2026-11-17", "period_end": "2026-11-23",
+        "unit_contexts": [{
+            "unit_id": 200,
+            "address": "50 Elm St - Unit A",
+            "advertised_rent": "1900.00", "days_on_market": 2,
+            "rentengine_status": "Available",
+            "price_changes": [
+                {"old_rent": "1800.00", "new_rent": "1900.00", "date_display": "Nov 20"},
+            ],
+            "since_listed": {}, "since_listed_date_display": None,
+            "upcoming_tours": [],
+        }],
+    }]
+    events = from_leasing_snapshots(snaps, "2026-11-01", "2026-11-30")
+    price = [e for e in events if e.kind == "listing_price_change"]
+    assert len(price) == 1
+    assert "raised" in price[0].fact_text
+
+
+def test_listing_price_no_old_kind():
+    """Old kind='price_change' no longer appears."""
+    snaps = [{
+        "period_start": "2026-11-17", "period_end": "2026-11-23",
+        "unit_contexts": [{
+            "unit_id": 145,
+            "address": "90 Moody Avenue - Unit #2",
+            "advertised_rent": "1795.00", "days_on_market": 4,
+            "rentengine_status": "Available",
+            "price_changes": [
+                {"old_rent": "1850.00", "new_rent": "1795.00", "date_display": "Nov 18"},
+            ],
+            "since_listed": {}, "since_listed_date_display": None,
+            "upcoming_tours": [],
+        }],
+    }]
+    events = from_leasing_snapshots(snaps, "2026-11-01", "2026-11-30")
+    assert not any(e.kind == "price_change" for e in events)
+
+
+# =====================================================================
+# Fix 3: Mason description fallback in maintenance_fact_text
+# =====================================================================
+
+from comms.feed import _sanitize_description
+
+
+def test_description_fallback_when_no_title_or_category():
+    """Description is used when text_index has no entry and category is empty."""
+    result = maintenance_fact_text(
+        "99999", "2026-11-01", "", {},
+        description="Faucet leaking in kitchen. Called plumber.",
+    )
+    assert result == "Faucet leaking in kitchen"
+
+
+def test_description_fallback_first_sentence_only():
+    """Only the first sentence of the description is used."""
+    result = maintenance_fact_text(
+        "99999", "2026-11-01", None, {},
+        description="Toilet running constantly. Tenant reported last week. Urgent.",
+    )
+    assert result == "Toilet running constantly"
+
+
+def test_description_fallback_capped_at_100_chars():
+    """Description is capped at ~100 characters (word boundary)."""
+    long_desc = "A " * 80  # 160 chars
+    result = maintenance_fact_text("99999", "2026-11-01", None, {}, description=long_desc)
+    assert len(result) <= 101  # _shorten allows up to limit
+
+
+def test_description_fallback_banned_words_scrubbed():
+    """Banned words in description are sanitized."""
+    result = maintenance_fact_text(
+        "99999", "2026-11-01", None, {},
+        description="Mold found in bathroom. Needs cleaning.",
+    )
+    assert "mold" not in result.lower()
+    assert "organic growth" in result.lower()
+
+
+def test_description_fallback_phone_scrubbed():
+    """Phone numbers in description are scrubbed."""
+    result = maintenance_fact_text(
+        "99999", "2026-11-01", None, {},
+        description="Call 555-123-4567 for access.",
+    )
+    assert "555" not in result
+    assert "[phone]" in result
+
+
+def test_description_fallback_owner_phrasing_scrubbed():
+    """Owner phrasing in description is scrubbed."""
+    result = maintenance_fact_text(
+        "99999", "2026-11-01", None, {},
+        description="Informed the owner about the issue.",
+    )
+    assert "the owner" not in result.lower()
+
+
+def test_description_not_used_when_title_exists():
+    """Description is ignored when text_index has a title."""
+    idx = {
+        "100": {
+            "title": "Fix roof leak",
+            "ai_summary": "",
+            "vendor_name": "",
+            "date_closed": "2026-11-15",
+        },
+    }
+    result = maintenance_fact_text(
+        "100", "2026-11-15", None, idx,
+        description="Something completely different",
+    )
+    assert result == "Fix roof leak"
+    assert "Something" not in result
+
+
+def test_description_not_used_when_category_exists():
+    """Category takes precedence when description is provided but category is non-empty."""
+    # Description is preferred over category per the new fallback order
+    result = maintenance_fact_text(
+        "99999", "2026-11-01", "Plumbing", {},
+        description="Faucet dripping",
+    )
+    # Description is now BEFORE category in fallback chain
+    assert result == "Faucet dripping"
+
+
+def test_description_empty_falls_through_to_category():
+    """Empty description falls through to category."""
+    result = maintenance_fact_text(
+        "99999", "2026-11-01", "HVAC", {},
+        description="",
+    )
+    assert result == "HVAC work"
+
+
+def test_description_blank_falls_through_to_category():
+    """Whitespace-only description falls through to category."""
+    result = maintenance_fact_text(
+        "99999", "2026-11-01", "Plumbing", {},
+        description="   ",
+    )
+    assert result == "plumbing work"
+
+
+def test_from_mason_fact_uses_description_fallback():
+    """from_mason_fact passes description to maintenance_fact_text."""
+    fact = _mason_completed_fact(
+        description="Garbage disposal jammed",
+        work_order_number="99999",
+        completed_date="2026-11-15",
+        sc_work_done_date="2026-11-15",
+    )
+    ev = from_mason_fact(fact, "completed", text_index={})
+    assert "Garbage disposal jammed" in ev.fact_text
+
+
+def test_sanitize_description_empty():
+    assert _sanitize_description("") == ""
+    assert _sanitize_description(None) == ""
+
+
+def test_sanitize_description_first_sentence():
+    assert _sanitize_description("First sentence. Second sentence.") == "First sentence"
+
+
+def test_sanitize_description_long_truncated():
+    long = "Word " * 30  # 150 chars
+    result = _sanitize_description(long, limit=100)
+    assert len(result) <= 100

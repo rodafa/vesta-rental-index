@@ -103,10 +103,12 @@ Maintenance: each Feed line already carries the date, the location and what was 
 done. State it once, in the past tense for completed work. Use the cost shown \
 and no other figure; never add a date that is not on the line.
 
-Leasing: a price_change line in the Feed states the old and new rent; mention \
-it once, as a fact. A listing_status line in Watching gives the current asking \
-rent, days on market and activity since listing; summarize it in one short \
-sentence. Use rent figures exactly as shown; never compute or round.
+Leasing: a listing_price_change line in the Feed is a change to the LISTING \
+price on a vacant unit (not a lease rent change). Report it once, as a fact, \
+using the direction shown (lowered / raised). A listing_status line in Watching \
+gives the current asking rent, days on market and activity since listing; \
+summarize it in one short sentence. Use rent figures exactly as shown; never \
+compute or round.
 
 Input fields per process:
 - status_line: the plain-English stage framing — this is your outcome source. \
@@ -3267,6 +3269,7 @@ def generate_portfolio_notes(
                             "notes_html": "",
                             "generated_note": "",
                             "approved_generated_note": "",
+                            "structured_note": {},
                             "status": "draft",
                             "validation_flags": validation_flags,
                         },

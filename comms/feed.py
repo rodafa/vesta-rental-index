@@ -110,6 +110,7 @@ def from_mason_fact(fact, bucket, text_index=None):
     unit_number = fact.get("unit_number", "")
     key = _mason_key(fact)
     category = _humanize_category(fact.get("category"))
+    desc = fact.get("description", "")
 
     if bucket == "completed":
         event_date = completed_event_date(fact)
@@ -119,6 +120,7 @@ def from_mason_fact(fact, bucket, text_index=None):
         mft = maintenance_fact_text(
             fact.get("work_order_number"), event_date, category, text_index,
             require_matching_date=True,
+            description=desc,
         )
         parts = [mft]
         if created_at:
@@ -144,6 +146,7 @@ def from_mason_fact(fact, bucket, text_index=None):
         mft = maintenance_fact_text(
             fact.get("work_order_number"), event_date, category, text_index,
             title_only=True,
+            description=desc,
         )
         text = mft
         if reason:
@@ -170,6 +173,7 @@ def from_mason_fact(fact, bucket, text_index=None):
 
         mft = maintenance_fact_text(
             fact.get("work_order_number"), event_date, category, text_index,
+            description=desc,
         )
         parts = [mft]
         parts.append(f"status: {status}")
@@ -479,17 +483,25 @@ def from_leasing_snapshots(weekly_snapshots, month_start, month_end):
                 if not old_rent or not new_rent:
                     continue
 
-                key = f"leasing:{uid}:price_change:{resolved}"
+                key = f"leasing:{uid}:listing_price_change:{resolved}"
                 if key in seen_keys:
                     continue
                 seen_keys.add(key)
+
+                # Determine direction from raw numeric values
+                try:
+                    _old = float(str(pc.get("old_rent", "0")).replace(",", ""))
+                    _new = float(str(pc.get("new_rent", "0")).replace(",", ""))
+                    direction = "lowered" if _new < _old else "raised"
+                except (ValueError, TypeError):
+                    direction = "changed"
 
                 events.append(FeedEvent(
                     date=resolved,
                     address=address,
                     unit_number=unit_number,
-                    kind="price_change",
-                    fact_text=f"rent adjusted from {old_rent} to {new_rent}",
+                    kind="listing_price_change",
+                    fact_text=f"listing price {direction} from {old_rent} to {new_rent}",
                     state="done",
                     source="leasing",
                     key=key,
@@ -767,14 +779,39 @@ def build_maintenance_text_index(weekly_snapshots):
     return index
 
 
+def _sanitize_description(raw, limit=100):
+    """Sanitize a Mason description for the feed: first sentence, capped."""
+    from maintenance.sanitizers import (
+        sanitize_banned_words,
+        scrub_owner_phrasing,
+        scrub_phone_numbers,
+    )
+    text = (raw or "").strip()
+    if not text:
+        return ""
+    text = sanitize_banned_words(text)
+    text = scrub_phone_numbers(text)
+    text = scrub_owner_phrasing(text)
+    # First sentence: split on period followed by space or end-of-string
+    first = re.split(r"\.\s", text, maxsplit=1)[0]
+    # Strip trailing period if present (we'll re-add nothing — feed lines are bare)
+    first = first.rstrip(".")
+    first = " ".join(first.split())  # collapse whitespace
+    if not first:
+        return ""
+    return _shorten(first, limit)
+
+
 def maintenance_fact_text(
     work_order_number, event_date, category, text_index,
     title_only=False, require_matching_date=False,
+    description="",
 ):
     """Return a clean one-line description for a work order.
 
     Uses text_index (from build_maintenance_text_index) when available,
-    otherwise falls back to category-based text.  Never raises.
+    then description (sanitized first sentence), then category-based
+    fallback text.  Never raises.
 
     title_only=True:  never append ai_summary.
     require_matching_date=True:  include ai_summary only when the entry's
@@ -811,6 +848,8 @@ def maintenance_fact_text(
                         text = f"{title}: {summary}"
                     else:
                         text = title
+        elif _sanitize_description(description):
+            text = _sanitize_description(description)
         elif isinstance(category, str) and category:
             words = category.split()
             if len(words) == 1 and category[0].isupper() and category[1:].islower():
