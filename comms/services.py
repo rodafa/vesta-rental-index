@@ -1113,10 +1113,7 @@ def _build_single_portfolio_prompt(section, period_start, as_of_date):
         "NEVER write \"no additional cost\", \"no cost\", or any phrase that "
         "implies a cost existed when there is none. "
         "NEVER state how many items were completed, open, or in progress. "
-        "No vendor findings, no history of prior visits, no QA detail. "
-        "If unattributed maintenance costs are flagged, add a final timeline "
-        "entry: \"Additional maintenance expenses are detailed in your owner "
-        "statement.\"\n"
+        "No vendor findings, no history of prior visits, no QA detail.\n"
         "3. For EVERY item labelled [wN] in Watching, a still_open entry — "
         "one entry per label, same order as Watching, no omissions, no "
         "merging. Each entry is ONE SENTENCE, MAX 20 WORDS. "
@@ -1349,6 +1346,47 @@ def _flag_redundant_dates(enriched_result):
     return hits
 
 
+def _normalize_ref(raw_ref):
+    """Normalize a ref string: strip whitespace, lowercase, strip surrounding []."""
+    s = str(raw_ref).strip().lower()
+    if s.startswith("[") and s.endswith("]"):
+        s = s[1:-1]
+    return s
+
+
+STATEMENT_NOTE_LINE = (
+    "Additional maintenance expenses are detailed in your owner statement."
+)
+
+
+def _strip_statement_habit_entries(ai_result, num_feed_events):
+    """Drop timeline entries that are the old-habit statement-note sentence.
+
+    If the model still emits a timeline entry whose ref is outside the
+    expected range AND whose line matches STATEMENT_NOTE_LINE exactly,
+    silently remove it so validation doesn't reject the whole response.
+    Any other unknown ref is left for the validator to flag.
+
+    Mutates ai_result["timeline"] in place.
+    """
+    timeline = ai_result.get("timeline")
+    if not isinstance(timeline, list):
+        return
+    expected = {f"e{i}" for i in range(1, num_feed_events + 1)}
+    cleaned = []
+    for entry in timeline:
+        if not isinstance(entry, dict):
+            cleaned.append(entry)
+            continue
+        ref = _normalize_ref(entry.get("ref", ""))
+        line = entry.get("line", "").strip()
+        if ref not in expected and line == STATEMENT_NOTE_LINE:
+            # Silently drop old-habit entry
+            continue
+        cleaned.append(entry)
+    ai_result["timeline"] = cleaned
+
+
 def _validate_labelled_response(ai_result, feed_events, watching_events):
     """Validate that the AI response has exactly the right refs.
 
@@ -1359,6 +1397,9 @@ def _validate_labelled_response(ai_result, feed_events, watching_events):
     - Every expected ref is present (missing_refs).
     - No unexpected refs (unknown_refs).
     - No duplicate refs (duplicate_refs).
+
+    Refs are normalized before comparison: stripped of whitespace,
+    lowercased, and surrounding [] removed.
     """
     expected_feed = {f"e{i}" for i in range(1, len(feed_events) + 1)}
     expected_watch = {f"w{i}" for i in range(1, len(watching_events) + 1)}
@@ -1379,7 +1420,7 @@ def _validate_labelled_response(ai_result, feed_events, watching_events):
     for entry in timeline:
         if not isinstance(entry, dict) or "ref" not in entry or "line" not in entry:
             return (False, "label_missing_refs")
-        feed_refs.append(entry["ref"])
+        feed_refs.append(_normalize_ref(entry["ref"]))
 
     feed_ref_set = set(feed_refs)
     if len(feed_refs) != len(feed_ref_set):
@@ -1396,7 +1437,7 @@ def _validate_labelled_response(ai_result, feed_events, watching_events):
     for entry in still_open:
         if not isinstance(entry, dict) or "ref" not in entry or "line" not in entry:
             return (False, "label_missing_refs")
-        watch_refs.append(entry["ref"])
+        watch_refs.append(_normalize_ref(entry["ref"]))
 
     watch_ref_set = set(watch_refs)
     if len(watch_refs) != len(watch_ref_set):
@@ -2826,6 +2867,10 @@ def _build_single_portfolio_generated_note(ai_result, section):
     if timeline_lines:
         parts.append("\n".join(timeline_lines))
 
+    # Statement note (system-appended, not from AI)
+    if section.get("has_unattributed_costs"):
+        parts.append(STATEMENT_NOTE_LINE)
+
     # Still open → "What We're Watching"
     still_open = ai_result.get("still_open", [])
     wo_ref_to_line = {}
@@ -3194,17 +3239,42 @@ def generate_portfolio_notes(
 
             # --- Labelled-response gate (hard reject with retry) ---
             if ai_result and not rejection_reason:
+                _strip_statement_habit_entries(
+                    ai_result, len(section.get("feed_events", [])),
+                )
                 label_ok, label_reason = _validate_labelled_response(
                     ai_result,
                     section.get("feed_events", []),
                     section.get("watching_events", []),
                 )
                 if not label_ok:
+                    _feed_evts = section.get("feed_events", [])
+                    _watch_evts = section.get("watching_events", [])
+                    _exp_feed = sorted(f"e{i}" for i in range(1, len(_feed_evts) + 1))
+                    _exp_watch = sorted(f"w{i}" for i in range(1, len(_watch_evts) + 1))
+                    _got_tl = sorted(
+                        _normalize_ref(e.get("ref", ""))
+                        for e in (ai_result.get("timeline") or [])
+                        if isinstance(e, dict)
+                    )
+                    _got_so = sorted(
+                        _normalize_ref(e.get("ref", ""))
+                        for e in (ai_result.get("still_open") or [])
+                        if isinstance(e, dict)
+                    )
                     logger.warning(
-                        "comms_label_mismatch_retrying",
+                        "comms_label_mismatch_retrying | portfolio=%s reason=%s "
+                        "expected_feed=%s expected_watch=%s "
+                        "got_timeline_refs=%s got_still_open_refs=%s",
+                        portfolio.name, label_reason,
+                        _exp_feed, _exp_watch, _got_tl, _got_so,
                         extra={
                             "portfolio": portfolio.name,
                             "reason": label_reason,
+                            "expected_feed": _exp_feed,
+                            "expected_watch": _exp_watch,
+                            "got_timeline_refs": _got_tl,
+                            "got_still_open_refs": _got_so,
                         },
                     )
                     # Retry once
@@ -3212,6 +3282,9 @@ def generate_portfolio_notes(
                         voice_guide.instructions, user_prompt,
                     )
                     if ai_result and not rejection_reason:
+                        _strip_statement_habit_entries(
+                            ai_result, len(section.get("feed_events", [])),
+                        )
                         label_ok, label_reason = _validate_labelled_response(
                             ai_result,
                             section.get("feed_events", []),
@@ -3223,13 +3296,35 @@ def generate_portfolio_notes(
             # --- Output gate: rejected responses get an empty note row ---
             if rejection_reason:
                 validation_flags["rejected"] = rejection_reason
+                _rej_feed_evts = section.get("feed_events", [])
+                _rej_watch_evts = section.get("watching_events", [])
+                _rej_exp_feed = sorted(f"e{i}" for i in range(1, len(_rej_feed_evts) + 1))
+                _rej_exp_watch = sorted(f"w{i}" for i in range(1, len(_rej_watch_evts) + 1))
+                _rej_got_tl = sorted(
+                    _normalize_ref(e.get("ref", ""))
+                    for e in ((ai_result or {}).get("timeline") or [])
+                    if isinstance(e, dict)
+                )
+                _rej_got_so = sorted(
+                    _normalize_ref(e.get("ref", ""))
+                    for e in ((ai_result or {}).get("still_open") or [])
+                    if isinstance(e, dict)
+                )
                 logger.warning(
-                    "comms_note_rejected",
+                    "comms_note_rejected | portfolio=%s reason=%s "
+                    "expected_feed=%s expected_watch=%s "
+                    "got_timeline_refs=%s got_still_open_refs=%s",
+                    portfolio.name, rejection_reason,
+                    _rej_exp_feed, _rej_exp_watch, _rej_got_tl, _rej_got_so,
                     extra={
                         "portfolio_id": portfolio.pk,
                         "portfolio": portfolio.name,
                         "period_start": str(period_start),
                         "reason": rejection_reason,
+                        "expected_feed": _rej_exp_feed,
+                        "expected_watch": _rej_exp_watch,
+                        "got_timeline_refs": _rej_got_tl,
+                        "got_still_open_refs": _rej_got_so,
                     },
                 )
 
@@ -3346,6 +3441,11 @@ def generate_portfolio_notes(
                 ai_result,
                 section.get("feed_events", []),
                 section.get("watching_events", []),
+            )
+            enriched["statement_note"] = (
+                STATEMENT_NOTE_LINE
+                if section.get("has_unattributed_costs")
+                else None
             )
 
             # Redundant own-date flag (soft)

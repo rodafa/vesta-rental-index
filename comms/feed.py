@@ -1043,6 +1043,14 @@ def render_watching_block(watching_events, as_of_date=None):
 # Structured-note enrichment (pure — no Django imports)
 # ---------------------------------------------------------------------------
 
+def _normalize_ref(raw_ref):
+    """Normalize a ref string: strip whitespace, lowercase, strip surrounding []."""
+    s = str(raw_ref).strip().lower()
+    if s.startswith("[") and s.endswith("]"):
+        s = s[1:-1]
+    return s
+
+
 def enrich_structured_note(ai_result, feed_events, watching_events):
     """Merge FeedEvent metadata into the AI's {ref, line} entries.
 
@@ -1050,14 +1058,17 @@ def enrich_structured_note(ai_result, feed_events, watching_events):
     entry carries: ref, line, date, location, kind, key, source; and
     for still_open: since and scheduled_date (since is null when
     scheduled_date is set).
+
+    Refs are normalized before index resolution so '[E3]' resolves like 'e3'.
     """
     result = {"intro": ai_result.get("intro", "")}
 
     enriched_timeline = []
     for entry in ai_result.get("timeline", []):
-        ref = entry.get("ref", "")
+        raw_ref = entry.get("ref", "")
+        ref = _normalize_ref(raw_ref)
         idx = int(ref[1:]) - 1 if ref.startswith("e") and ref[1:].isdigit() else None
-        base = {"ref": ref, "line": entry.get("line", "")}
+        base = {"ref": raw_ref, "line": entry.get("line", "")}
         if idx is not None and 0 <= idx < len(feed_events):
             ev = feed_events[idx]
             base.update({
@@ -1071,9 +1082,10 @@ def enrich_structured_note(ai_result, feed_events, watching_events):
 
     enriched_still_open = []
     for entry in ai_result.get("still_open", []):
-        ref = entry.get("ref", "")
+        raw_ref = entry.get("ref", "")
+        ref = _normalize_ref(raw_ref)
         idx = int(ref[1:]) - 1 if ref.startswith("w") and ref[1:].isdigit() else None
-        base = {"ref": ref, "line": entry.get("line", "")}
+        base = {"ref": raw_ref, "line": entry.get("line", "")}
         if idx is not None and 0 <= idx < len(watching_events):
             ev = watching_events[idx]
             since = ev.since if not ev.scheduled_date else None

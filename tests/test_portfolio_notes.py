@@ -1114,6 +1114,58 @@ class TestValidateLabelled:
         assert not ok
         assert reason == "label_duplicate_refs"
 
+    def test_bracket_ref_accepted(self):
+        """'[e1]' normalizes to 'e1' and passes validation."""
+        from comms.services import _validate_labelled_response
+
+        ai = {
+            "intro": "OK.",
+            "timeline": [{"ref": "[e1]", "line": "Done."}],
+            "still_open": [{"ref": "[w1]", "line": "Watching."}],
+        }
+        ok, reason = _validate_labelled_response(ai, [self._ev()], [self._wev()])
+        assert ok
+        assert reason is None
+
+    def test_uppercase_ref_accepted(self):
+        """'E1' normalizes to 'e1' and passes validation."""
+        from comms.services import _validate_labelled_response
+
+        ai = {
+            "intro": "OK.",
+            "timeline": [{"ref": "E1", "line": "Done."}],
+            "still_open": [{"ref": "W1", "line": "Watching."}],
+        }
+        ok, reason = _validate_labelled_response(ai, [self._ev()], [self._wev()])
+        assert ok
+        assert reason is None
+
+    def test_whitespace_ref_accepted(self):
+        """' e1 ' normalizes to 'e1' and passes validation."""
+        from comms.services import _validate_labelled_response
+
+        ai = {
+            "intro": "OK.",
+            "timeline": [{"ref": " e1 ", "line": "Done."}],
+            "still_open": [],
+        }
+        ok, reason = _validate_labelled_response(ai, [self._ev()], [])
+        assert ok
+        assert reason is None
+
+    def test_bracket_uppercase_whitespace_combined(self):
+        """' [E1] ' with all noise still passes."""
+        from comms.services import _validate_labelled_response
+
+        ai = {
+            "intro": "OK.",
+            "timeline": [{"ref": " [E1] ", "line": "Done."}],
+            "still_open": [],
+        }
+        ok, reason = _validate_labelled_response(ai, [self._ev()], [])
+        assert ok
+        assert reason is None
+
 
 class TestComputeWordLimit:
     """_compute_word_limit: 150 + 50 × distinct active units, floor 200."""
@@ -1514,6 +1566,159 @@ class TestBackfillGeneratedNote:
         note = _build_single_portfolio_generated_note(ai, section)
         assert "What We're Watching:" in note
         assert "- Roof inspection pending." in note
+
+    def test_statement_note_appended_when_unattributed(self):
+        from comms.services import (
+            _build_single_portfolio_generated_note,
+            STATEMENT_NOTE_LINE,
+        )
+
+        section = {
+            "feed_events": [self._ev("mason:42", "mason")],
+            "watching_events": [],
+            "has_unattributed_costs": True,
+        }
+        ai = {
+            "intro": "Busy month.",
+            "timeline": [{"ref": "e1", "line": "Sink repaired."}],
+            "still_open": [],
+        }
+        note = _build_single_portfolio_generated_note(ai, section)
+        assert STATEMENT_NOTE_LINE in note
+        # Statement line appears AFTER timeline
+        tl_pos = note.index("Sink repaired.")
+        st_pos = note.index(STATEMENT_NOTE_LINE)
+        assert st_pos > tl_pos
+
+    def test_statement_note_absent_when_no_unattributed(self):
+        from comms.services import (
+            _build_single_portfolio_generated_note,
+            STATEMENT_NOTE_LINE,
+        )
+
+        section = {
+            "feed_events": [self._ev("mason:42", "mason")],
+            "watching_events": [],
+            "has_unattributed_costs": False,
+        }
+        ai = {
+            "intro": "Quiet month.",
+            "timeline": [{"ref": "e1", "line": "Sink repaired."}],
+            "still_open": [],
+        }
+        note = _build_single_portfolio_generated_note(ai, section)
+        assert STATEMENT_NOTE_LINE not in note
+
+    def test_statement_note_before_still_open(self):
+        from comms.services import (
+            _build_single_portfolio_generated_note,
+            STATEMENT_NOTE_LINE,
+        )
+
+        section = {
+            "feed_events": [self._ev("mason:42", "mason")],
+            "watching_events": [self._wev("mason:99", "mason")],
+            "has_unattributed_costs": True,
+        }
+        ai = {
+            "intro": "Month.",
+            "timeline": [{"ref": "e1", "line": "Repaired."}],
+            "still_open": [{"ref": "w1", "line": "Watching item."}],
+        }
+        note = _build_single_portfolio_generated_note(ai, section)
+        st_pos = note.index(STATEMENT_NOTE_LINE)
+        wo_pos = note.index("What We're Watching:")
+        assert st_pos < wo_pos
+
+
+class TestStatementHabitGuard:
+    """_strip_statement_habit_entries drops only the exact statement sentence."""
+
+    def _ev(self, key="process:p1"):
+        from comms.feed import FeedEvent
+        return FeedEvent(
+            date="2026-05-10", address="100 Main St", unit_number="",
+            kind="renewal", fact_text="text", state="done",
+            source="leadsimple", key=key,
+        )
+
+    def test_drops_exact_statement_sentence(self):
+        from comms.services import (
+            _strip_statement_habit_entries,
+            STATEMENT_NOTE_LINE,
+        )
+
+        ai = {
+            "timeline": [
+                {"ref": "e1", "line": "Renewed."},
+                {"ref": "e2", "line": STATEMENT_NOTE_LINE},
+            ],
+        }
+        _strip_statement_habit_entries(ai, 1)  # only e1 expected
+        assert len(ai["timeline"]) == 1
+        assert ai["timeline"][0]["ref"] == "e1"
+
+    def test_keeps_other_unknown_ref(self):
+        from comms.services import _strip_statement_habit_entries
+
+        ai = {
+            "timeline": [
+                {"ref": "e1", "line": "Renewed."},
+                {"ref": "e2", "line": "Some other text."},
+            ],
+        }
+        _strip_statement_habit_entries(ai, 1)  # only e1 expected
+        # e2 kept — not the statement sentence
+        assert len(ai["timeline"]) == 2
+
+    def test_keeps_statement_sentence_with_known_ref(self):
+        """If the model puts the statement sentence under a valid ref, keep it."""
+        from comms.services import (
+            _strip_statement_habit_entries,
+            STATEMENT_NOTE_LINE,
+        )
+
+        ai = {
+            "timeline": [
+                {"ref": "e1", "line": STATEMENT_NOTE_LINE},
+            ],
+        }
+        _strip_statement_habit_entries(ai, 1)  # e1 IS expected
+        assert len(ai["timeline"]) == 1
+
+    def test_no_mutation_when_no_timeline(self):
+        from comms.services import _strip_statement_habit_entries
+
+        ai = {"intro": "text"}
+        _strip_statement_habit_entries(ai, 2)
+        assert "timeline" not in ai
+
+
+class TestPromptNoStatementInstruction:
+    """Prompt must not contain the removed unattributed costs instruction."""
+
+    def test_prompt_no_unattributed_instruction(self):
+        from comms.services import _build_single_portfolio_prompt
+        from comms.feed import FeedEvent
+
+        section = {
+            "portfolio_name": "Test",
+            "financials": {},
+            "maintenance": {},
+            "cost_facts": {},
+            "has_unattributed_costs": True,
+            "feed_events": [FeedEvent(
+                "2026-11-15", "100 Main St", "", "completed",
+                "fix faucet", "done", "mason", "mason:42",
+            )],
+            "watching_events": [],
+        }
+        from datetime import date as _d
+        prompt = _build_single_portfolio_prompt(
+            section, _d(2026, 11, 1), _d(2026, 11, 30),
+        )
+        assert "add a final timeline entry" not in prompt
+        assert "detailed in your owner statement" not in prompt
 
 
 class TestAsOfDate:

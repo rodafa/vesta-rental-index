@@ -106,6 +106,26 @@ class TestRenderOwnerNotesHtml:
         assert "Moved Out Still Paying" not in html
         assert "process" not in html.lower() or "process" in text.lower()
 
+    def test_statement_note_renders_as_undated_paragraph(self):
+        """Statement note (plain paragraph) renders as <p>, not in a table."""
+        from comms.services import STATEMENT_NOTE_LINE
+
+        text = (
+            "Busy month.\n\n"
+            "- Dec 3: Sink was repaired.\n\n"
+            f"{STATEMENT_NOTE_LINE}\n\n"
+            "What We're Watching:\n- Roof inspection pending."
+        )
+        html = _render_owner_notes_html(text)
+        # Statement note is in a <p>, not in a <td>
+        assert f"<p " in html
+        assert STATEMENT_NOTE_LINE in html
+        # Must NOT be in a table row (no date column)
+        import re
+        td_matches = re.findall(r"<td[^>]*>([^<]*)</td>", html)
+        for m in td_matches:
+            assert STATEMENT_NOTE_LINE not in m
+
 
 class TestStripOwnDatePhrase:
     """Tests for redundant own-date stripping."""

@@ -28,6 +28,7 @@ from comms.feed import (
     _redact_vendor_from_title,
     is_portfolio_quiet,
     enrich_structured_note,
+    _normalize_ref,
     _scheduled_date_has_passed,
 )
 
@@ -2624,3 +2625,75 @@ def test_sanitize_description_long_truncated():
     long = "Word " * 30  # 150 chars
     result = _sanitize_description(long, limit=100)
     assert len(result) <= 100
+
+
+# =====================================================================
+# _normalize_ref
+# =====================================================================
+
+def test_normalize_ref_strips_brackets():
+    assert _normalize_ref("[e1]") == "e1"
+
+
+def test_normalize_ref_lowercases():
+    assert _normalize_ref("E3") == "e3"
+
+
+def test_normalize_ref_strips_whitespace():
+    assert _normalize_ref("  e2  ") == "e2"
+
+
+def test_normalize_ref_combined():
+    """Brackets + uppercase + whitespace all normalized together."""
+    assert _normalize_ref("  [E5] ") == "e5"
+
+
+def test_normalize_ref_passthrough():
+    """Already-normal ref unchanged."""
+    assert _normalize_ref("w3") == "w3"
+
+
+# =====================================================================
+# enrich_structured_note — bracket-ref resolution
+# =====================================================================
+
+def test_enrich_structured_note_bracket_ref_resolves():
+    """enrich resolves '[e1]' the same as 'e1'."""
+    ai_result = {
+        "intro": "Quiet month.",
+        "timeline": [{"ref": "[e1]", "line": "Repaired."}],
+        "still_open": [],
+    }
+    feed_events = [FeedEvent(
+        "2026-11-15", "123 Main St", "A", "completed", "fix faucet",
+        "done", "mason", "mason:42", unit_id=10,
+    )]
+    result = enrich_structured_note(ai_result, feed_events, [])
+    entry = result["timeline"][0]
+    # Metadata resolved despite bracket ref
+    assert entry["kind"] == "completed"
+    assert entry["key"] == "mason:42"
+    assert entry["source"] == "mason"
+    # Raw ref preserved in output
+    assert entry["ref"] == "[e1]"
+
+
+def test_enrich_structured_note_uppercase_ref_resolves():
+    """enrich resolves 'E1' the same as 'e1'."""
+    ai_result = {
+        "intro": "",
+        "timeline": [{"ref": "E1", "line": "Done."}],
+        "still_open": [{"ref": "W1", "line": "Open."}],
+    }
+    feed_events = [FeedEvent(
+        "2026-11-15", "100 Elm St", "", "completed", "repair",
+        "done", "mason", "mason:50",
+    )]
+    watching_events = [FeedEvent(
+        None, "200 Oak Ave", "", "open", "leak",
+        "open", "mason", "mason:60",
+        since="2026-10-01",
+    )]
+    result = enrich_structured_note(ai_result, feed_events, watching_events)
+    assert result["timeline"][0]["key"] == "mason:50"
+    assert result["still_open"][0]["key"] == "mason:60"
