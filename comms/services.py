@@ -1287,6 +1287,46 @@ def _line_contains_own_date(line, date_str):
     return False
 
 
+def _strip_own_date_phrase(line, date_str):
+    """Remove a line's own-date phrase when it restates the event date.
+
+    Strips patterns like "on December 3rd", "on Dec 3", "December 3rd",
+    etc. — but ONLY when the date matches *date_str* (YYYY-MM-DD).
+    Other dates (scheduled dates, etc.) are never touched.
+
+    Returns the cleaned line.
+    """
+    if not date_str or not line:
+        return line
+    try:
+        d = _date.fromisoformat(date_str)
+    except (ValueError, TypeError):
+        return line
+
+    full_name, abbrev = _MONTH_NAMES[d.month]
+    day = str(d.day)
+    day_zp = f"{d.day:02d}"
+
+    # Build patterns in order: longest first so we don't leave fragments.
+    # "on December 3rd" / "on Dec 3" / "December 3rd" / "Dec 3"
+    patterns = []
+    for name in (full_name, abbrev):
+        for d_str in (day, day_zp):
+            for suffix in _ORDINAL_SUFFIXES:
+                patterns.append(rf"\s*on\s+{re.escape(name)}\s+{re.escape(d_str)}{suffix}")
+                patterns.append(rf"\s*{re.escape(name)}\s+{re.escape(d_str)}{suffix}")
+            patterns.append(rf"\s*on\s+{re.escape(name)}\s+{re.escape(d_str)}(?!\d)")
+            patterns.append(rf"\s*{re.escape(name)}\s+{re.escape(d_str)}(?!\d)")
+
+    for pat in patterns:
+        line = re.sub(pat, "", line, flags=re.IGNORECASE)
+
+    # Clean up orphaned punctuation: ", ." → ".", "  " → " "
+    line = re.sub(r"\s*,\s*\.", ".", line)
+    line = re.sub(r"\s{2,}", " ", line)
+    return line.strip()
+
+
 def _flag_redundant_dates(enriched_result):
     """Flag timeline/still_open lines that restate their own event date.
 
@@ -1888,24 +1928,152 @@ def _render_process_block(parts, process, escape):
 
 
 def _render_notes_html_from_text(text):
-    """
-    Render plain-text generated_note as inline-styled HTML for the notes_html
-    fragment. Used when an admin edits the note text in the dashboard.
+    """Legacy wrapper — calls the new structure-aware renderer."""
+    return _render_owner_notes_html(text)
+
+
+# Regex: "- Mon D: story" or "- Month D: story"  (date prefix on a bullet)
+_DATED_LINE_RE = re.compile(
+    r"^-\s+"
+    r"((?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*"
+    r"\s+\d{1,2})"
+    r":\s*(.*)$"
+)
+
+# Regex: plain bullet "- story"
+_BULLET_RE = re.compile(r"^[-•*]\s+(.*)$")
+
+
+def _render_owner_notes_html(text):
+    """Render approved_generated_note text as owner-facing inline-styled HTML.
+
+    Understands the text format produced by _build_single_portfolio_generated_note:
+      - Intro paragraph(s)
+      - Dated timeline bullets: "- Mon D: story"
+      - Plain bullets: "- story"
+      - "What We're Watching:" block → rendered as "Still open"
+
+    Hand-edited lines (no bullet marker) render as plain paragraphs, never dropped.
+    No portfolio H2 — the financials block already carries that heading.
     """
     from django.utils.html import escape
 
     if not text or not text.strip():
         return ""
 
-    paragraphs = text.strip().split("\n\n")
+    _P = (
+        'style="margin:0 0 12px; font-family:Georgia,serif; '
+        'font-size:15px; line-height:1.6; color:#555555;"'
+    )
+    _H3 = (
+        'style="margin:16px 0 8px; font-family:Helvetica,Arial,sans-serif; '
+        'font-size:16px; font-weight:600; color:#1E3D58; '
+        'border-bottom:2px solid #6EA5CD; padding-bottom:6px;"'
+    )
+    _TD_DATE = (
+        'style="color:#1E3D58; font-family:Helvetica,Arial,sans-serif; '
+        'font-size:14px; font-weight:600; white-space:nowrap; '
+        'vertical-align:top; padding:4px 12px 4px 0;"'
+    )
+    _TD_STORY = (
+        'style="font-family:Georgia,serif; font-size:15px; '
+        'line-height:1.5; color:#555555; vertical-align:top; padding:4px 0;"'
+    )
+    _LI = (
+        'style="margin:0 0 4px; font-family:Georgia,serif; '
+        'font-size:15px; line-height:1.6; color:#222222;"'
+    )
+    _UL = (
+        'style="margin:0 0 12px; padding-left:20px; list-style-type:disc;"'
+    )
+
+    blocks = text.strip().split("\n\n")
     parts = []
-    for p in paragraphs:
-        escaped = escape(p).replace("\n", "<br>")
-        parts.append(
-            f'<p style="margin:0 0 12px; font-family:Georgia,serif; '
-            f'font-size:15px; line-height:1.6; color:#555555;">{escaped}</p>'
+
+    for block in blocks:
+        lines = block.split("\n")
+
+        # Detect "What We're Watching:" header
+        if lines[0].strip().lower().startswith("what we're watching"):
+            parts.append(f'<h3 {_H3}>Still open</h3>')
+            bullet_lines = lines[1:] if len(lines) > 1 else []
+            if bullet_lines:
+                parts.append(f'<ul {_UL}>')
+                for bl in bullet_lines:
+                    m = _BULLET_RE.match(bl.strip())
+                    content = escape(m.group(1)) if m else escape(bl.strip())
+                    if content:
+                        parts.append(f'<li {_LI}>{content}</li>')
+                parts.append('</ul>')
+            continue
+
+        # Check if this block has any bullet lines
+        has_bullets = any(
+            _DATED_LINE_RE.match(l.strip()) or _BULLET_RE.match(l.strip())
+            for l in lines
         )
+
+        if has_bullets:
+            # Timeline / bullet block → table
+            parts.append(
+                '<table style="border-collapse:collapse; width:100%; '
+                'margin:0 0 12px;" cellpadding="0" cellspacing="0">'
+            )
+            for line in lines:
+                stripped = line.strip()
+                dm = _DATED_LINE_RE.match(stripped)
+                if dm:
+                    date_part = escape(dm.group(1))
+                    story = dm.group(2)
+                    # Strip redundant own-date from the story at render time
+                    # Parse the date from the prefix to get YYYY-MM-DD
+                    iso = _parse_date_prefix(dm.group(1))
+                    if iso:
+                        story = _strip_own_date_phrase(story, iso)
+                    story_escaped = escape(story)
+                    parts.append(
+                        f'<tr><td {_TD_DATE}>{date_part}</td>'
+                        f'<td {_TD_STORY}>{story_escaped}</td></tr>'
+                    )
+                    continue
+                bm = _BULLET_RE.match(stripped)
+                if bm:
+                    story_escaped = escape(bm.group(1))
+                    parts.append(
+                        f'<tr><td {_TD_DATE}></td>'
+                        f'<td {_TD_STORY}>{story_escaped}</td></tr>'
+                    )
+                    continue
+                # Non-bullet line inside a bullet block (hand-edited)
+                if stripped:
+                    parts.append(
+                        f'<tr><td colspan="2" {_TD_STORY}>'
+                        f'{escape(stripped)}</td></tr>'
+                    )
+            parts.append('</table>')
+        else:
+            # Plain paragraph block (intro or hand-added text)
+            escaped = escape(block).replace("\n", "<br>")
+            parts.append(f'<p {_P}>{escaped}</p>')
+
     return "\n".join(parts)
+
+
+def _parse_date_prefix(prefix_str):
+    """Parse 'Dec 3' or 'December 15' into 'YYYY-MM-DD'.
+
+    Returns the ISO string or None on failure. Appends a dummy year to
+    avoid Python 3.13+ DeprecationWarning for year-less strptime.
+    """
+    import datetime as _dt
+    s = prefix_str.strip()
+    for fmt in ("%b %d %Y", "%B %d %Y"):
+        try:
+            parsed = _dt.datetime.strptime(f"{s} 2026", fmt)
+            return f"2026-{parsed.month:02d}-{parsed.day:02d}"
+        except ValueError:
+            continue
+    return None
 
 
 def build_portfolio_section(
@@ -2649,6 +2817,7 @@ def _build_single_portfolio_generated_note(ai_result, section):
         if line:
             date_str = _format_event_date(ev.date)
             if date_str:
+                line = _strip_own_date_phrase(line, ev.date)
                 timeline_lines.append(f"- {date_str}: {line}")
             else:
                 timeline_lines.append(f"- {line}")
@@ -3904,8 +4073,9 @@ def assemble_owner_email(recipient_email, period_start, period_type="monthly"):
             "duplicate_statements": [str],   # portfolio names with duplicate statements
         }
 
-    For each portfolio, uses approved_generated_note (and re-rendered
-    notes_html) when non-blank; otherwise uses the generated content.
+    For each portfolio, renders approved_generated_note through the
+    text→HTML renderer. Portfolios without approved_generated_note are
+    logged and treated as not ready (skipped from notes, all_approved=False).
 
     Orders portfolios ALPHABETICALLY by name.
     """
@@ -4022,13 +4192,18 @@ def assemble_owner_email(recipient_email, period_start, period_type="monthly"):
         elif portfolio.name not in duplicate_statements:
             missing_statements.append(portfolio.name)
 
-        # Use approved content if available, otherwise generated
+        # Always render from approved text — never fall back to stored notes_html
         if note.approved_generated_note:
-            notes_html = _render_notes_html_from_text(note.approved_generated_note)
+            notes_html = _render_owner_notes_html(note.approved_generated_note)
+            notes_parts.append(notes_html)
         else:
-            notes_html = note.notes_html
-
-        notes_parts.append(notes_html)
+            logger.warning(
+                "comms_owner_note_missing_approved_text",
+                extra={"portfolio": portfolio.name},
+            )
+            # Mark this portfolio so the send endpoint can name it in gating
+            portfolio_info[-1]["notes_missing"] = True
+            all_approved = False
 
     return {
         "owner_name": owner_name,
@@ -4469,6 +4644,8 @@ def get_recipients_for_period(period_start, period_type="monthly"):
                     "status": note.status,
                 })
                 if note.status != "approved":
+                    all_approved = False
+                elif not note.approved_generated_note:
                     all_approved = False
             else:
                 portfolio_info.append({

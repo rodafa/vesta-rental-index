@@ -9,6 +9,7 @@ import math
 import re
 from dataclasses import dataclass
 
+from integrations.utils import display_unit_number
 from maintenance.work_order_dates import completed_event_date, cancelled_event_date
 
 
@@ -222,7 +223,7 @@ def recommendation_event(fact, text_index=None):
 def from_process_fact(fact, category=""):
     """Normalize a LeadSimple pipeline process fact dict into a FeedEvent."""
     address = fact.get("address", "")
-    unit_number = fact.get("unit_number", "")
+    unit_number = display_unit_number(fact.get("unit_number", ""), address)
     process_id = fact.get("process_id", "")
     category = category or fact.get("category", "")
     stage_name = fact.get("stage_name", "")

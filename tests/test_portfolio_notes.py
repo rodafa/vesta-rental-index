@@ -237,11 +237,15 @@ class TestAssembleOwnerEmail:
         # Alpha's approved_generated_note contains "(reviewed)"
         assert "(reviewed)" in result["notes_html"]
 
-    def test_generated_content_fallback(self, portfolios, owners, portfolio_notes):
-        """For draft notes without approved_generated_note, use generated content."""
+    def test_unapproved_note_not_sent(self, portfolios, owners, portfolio_notes):
+        """Beta (draft, no approved_generated_note) is excluded from notes_html."""
         result = assemble_owner_email("shared@example.com", PERIOD_START)
-        # Beta's notes_html should be the original generated
-        assert "Beta" in result["notes_html"]
+        # Alpha's approved text renders into notes_html
+        assert "Alpha had a great month" in result["notes_html"]
+        # Beta has no approved text — its content must NOT appear
+        assert "Beta" not in result["notes_html"]
+        # all_approved is False because Beta is draft
+        assert result["all_approved"] is False
 
     def test_blank_email_excluded(self, portfolios, owners, portfolio_notes):
         """Blank email returns empty result."""
@@ -1696,7 +1700,8 @@ class TestPortfolioNotesAPI:
         )
         assert resp.status_code == 200
         note.refresh_from_db()
-        assert note.generated_note == "Updated text."
+        assert note.approved_generated_note == "Updated text."
+        assert note.generated_note == "Beta was quiet."
 
     def test_delete_draft(self, client, admin_user, portfolio_notes):
         client.force_login(admin_user)

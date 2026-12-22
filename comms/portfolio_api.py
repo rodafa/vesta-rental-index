@@ -34,6 +34,7 @@ from .models import EmailDraft, PortfolioMonthlyNote
 from .services import (
     _normalize_email,
     _format_period_label,
+    _render_owner_notes_html,
     assemble_owner_email,
     generate_portfolio_notes,
     get_portfolio_generation_scope,
@@ -119,6 +120,9 @@ def _serialize_portfolio_note(note):
     # Property count for this portfolio
     property_count = note.portfolio.properties.filter(is_active=True).count()
 
+    # Rendered preview: same renderer the email uses
+    preview_html = _render_owner_notes_html(display_note)
+
     return {
         "id": note.pk,
         "portfolio_id": note.portfolio.pk,
@@ -129,6 +133,7 @@ def _serialize_portfolio_note(note):
         "approved_generated_note": note.approved_generated_note,
         "display_note": display_note,
         "word_count": word_count,
+        "preview_html": preview_html,
         "financials_html": note.financials_html,
         "notes_html": note.notes_html,
         "statement_period": statement_period,
@@ -285,8 +290,10 @@ def approve_portfolio_note(request, note_id):
             status=400,
         )
 
+    if not note.approved_generated_note:
+        note.approved_generated_note = note.generated_note
     note.status = "approved"
-    note.save(update_fields=["status", "updated_at"])
+    note.save(update_fields=["status", "approved_generated_note", "updated_at"])
 
     return JsonResponse(_serialize_portfolio_note(note))
 
@@ -547,7 +554,7 @@ def send_recipient(request, email):
     if not assembled["all_approved"]:
         gating = [
             p["name"] for p in assembled["portfolios"]
-            if p["status"] != "approved"
+            if p["status"] != "approved" or p.get("notes_missing")
         ]
         return JsonResponse({
             "ok": False,

@@ -101,3 +101,19 @@ def normalize_address(address):
     text = re.sub(r"\s+", " ", text)
     words = text.split()
     return " ".join(_ABBREVIATIONS.get(w, w) for w in words)
+
+
+def display_unit_number(raw, address=""):
+    """Clean unit_number for display: suppress address echo.
+
+    Returns the raw value unchanged UNLESS the unit_number is just the
+    address repeated (e.g. "32 2nd Street" as unit for "32 2nd Street").
+    In that case returns "".
+    """
+    if not raw:
+        return ""
+    cleaned = raw.strip()
+    if cleaned and address:
+        if normalize_address(cleaned) == normalize_address(address):
+            return ""
+    return cleaned

@@ -237,7 +237,7 @@
             '</div>' +
           '</div>' +
           '<div class="note-edit" data-edit="note"><textarea data-ta="note">' + esc(displayNote) + '</textarea></div>' +
-          '<div class="note-preview" data-preview="note"><div class="em-h">' + esc(n.portfolio_name) + '</div><div class="em-body">' + (displayNote ? esc(displayNote).replace(/\n/g, '<br>') : '<em>No note generated.</em>') + '</div></div>' +
+          '<div class="note-preview" data-preview="note"><div class="em-body">' + (n.preview_html || '<em>No note generated.</em>') + '</div></div>' +
         '</div>' +
       '</div>' +
       '<div class="pf recip-card">' +
