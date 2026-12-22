@@ -7,7 +7,7 @@ Imports only the standard library and maintenance.work_order_dates.
 import datetime
 import math
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from integrations.utils import display_unit_number
 from maintenance.work_order_dates import completed_event_date, cancelled_event_date
@@ -46,6 +46,7 @@ class FeedEvent:
     since: str | None = None  # "YYYY-MM-DD" for watching pointers
     unit_id: int | None = None          # core.Unit PK when resolvable
     scheduled_date: str | None = None   # "YYYY-MM-DD" for open Mason WOs
+    metadata: dict | None = None         # structured data for deterministic rendering
 
     @property
     def location(self):
@@ -571,6 +572,18 @@ def from_leasing_snapshots(weekly_snapshots, month_start, month_end):
             since_display, latest_ps, latest_pe, past_only=True,
         )
 
+        # Structured metadata for deterministic rendering in enrichment
+        listing_meta = {}
+        if advertised:
+            listing_meta["asking"] = advertised
+        if dom is not None:
+            listing_meta["days_on_market"] = dom
+        if since_listed and isinstance(since_listed, dict):
+            for mkey in ("leads", "showings_completed", "applications_received"):
+                val = since_listed.get(mkey)
+                if val is not None:
+                    listing_meta[mkey] = val
+
         events.append(FeedEvent(
             date=None,
             address=address,
@@ -582,6 +595,7 @@ def from_leasing_snapshots(weekly_snapshots, month_start, month_end):
             key=f"leasing:{uid}:status",
             since=since_resolved,
             unit_id=uid,
+            metadata=listing_meta or None,
         ))
 
     events.sort(key=lambda e: (e.date or "", e.key))
@@ -1051,6 +1065,49 @@ def _normalize_ref(raw_ref):
     return s
 
 
+def _build_listing_line(ev):
+    """Build a deterministic still_open line from a listing_status event.
+
+    Returns a string like:
+      "26 Reid St - Unit 8 is listed at $1,200 — 38 days on market,
+       8 leads, 4 showings, 0 applications."
+
+    Counts whose value is None are omitted entirely.
+    Returns None if the event has no metadata (should not happen for
+    listing_status events, but fail gracefully).
+    """
+    meta = ev.metadata
+    if not meta:
+        return None
+
+    parts = [f"{ev.location} is listed"]
+
+    asking = meta.get("asking")
+    if asking:
+        parts.append(f" at {asking}")
+
+    detail = []
+    dom = meta.get("days_on_market")
+    if dom is not None:
+        detail.append(f"{dom} {'day' if dom == 1 else 'days'} on market")
+    leads = meta.get("leads")
+    if leads is not None:
+        detail.append(f"{leads} {'lead' if leads == 1 else 'leads'}")
+    showings = meta.get("showings_completed")
+    if showings is not None:
+        detail.append(f"{showings} {'showing' if showings == 1 else 'showings'}")
+    apps = meta.get("applications_received")
+    if apps is not None:
+        detail.append(f"{apps} {'application' if apps == 1 else 'applications'}")
+
+    if detail:
+        parts.append(" \u2014 ")
+        parts.append(", ".join(detail))
+
+    parts.append(".")
+    return "".join(parts)
+
+
 def enrich_structured_note(ai_result, feed_events, watching_events):
     """Merge FeedEvent metadata into the AI's {ref, line} entries.
 
@@ -1058,6 +1115,9 @@ def enrich_structured_note(ai_result, feed_events, watching_events):
     entry carries: ref, line, date, location, kind, key, source; and
     for still_open: since and scheduled_date (since is null when
     scheduled_date is set).
+
+    For listing_status events the model's line is replaced with a
+    deterministic system-built line carrying counts.
 
     Refs are normalized before index resolution so '[E3]' resolves like 'e3'.
     """
@@ -1098,6 +1158,11 @@ def enrich_structured_note(ai_result, feed_events, watching_events):
                 "since": since,
                 "scheduled_date": ev.scheduled_date,
             })
+            # Deterministic override for listing_status lines
+            if ev.kind == "listing_status":
+                det_line = _build_listing_line(ev)
+                if det_line is not None:
+                    base["line"] = det_line
         enriched_still_open.append(base)
 
     result["timeline"] = enriched_timeline

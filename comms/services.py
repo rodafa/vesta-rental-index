@@ -970,7 +970,7 @@ def _owner_greeting_name(owner):
     return "there"
 
 
-from comms.feed import render_feed_block, render_watching_block, maintenance_fact_text, _humanize_category, build_maintenance_text_index, enrich_structured_note  # noqa: E402
+from comms.feed import render_feed_block, render_watching_block, maintenance_fact_text, _humanize_category, build_maintenance_text_index, enrich_structured_note, _build_listing_line  # noqa: E402
 
 
 def _build_single_portfolio_prompt(section, period_start, as_of_date):
@@ -2882,8 +2882,14 @@ def _build_single_portfolio_generated_note(ai_result, section):
     for i, ev in enumerate(watching_events, 1):
         ref = f"w{i}"
         line = wo_ref_to_line.get(ref, "")
-        if line:
-            wo_lines.append(f"- {line}")
+        if not line:
+            continue
+        # Deterministic override for listing_status lines
+        if ev.kind == "listing_status":
+            det_line = _build_listing_line(ev)
+            if det_line is not None:
+                line = det_line
+        wo_lines.append(f"- {line}")
     if wo_lines:
         parts.append("What We're Watching:\n" + "\n".join(wo_lines))
 

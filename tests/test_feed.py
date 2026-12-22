@@ -30,6 +30,7 @@ from comms.feed import (
     enrich_structured_note,
     _normalize_ref,
     _scheduled_date_has_passed,
+    _build_listing_line,
 )
 
 
@@ -2697,3 +2698,163 @@ def test_enrich_structured_note_uppercase_ref_resolves():
     result = enrich_structured_note(ai_result, feed_events, watching_events)
     assert result["timeline"][0]["key"] == "mason:50"
     assert result["still_open"][0]["key"] == "mason:60"
+
+
+# =====================================================================
+# _build_listing_line — deterministic listing line
+# =====================================================================
+
+def test_build_listing_line_full_counts():
+    """All counts present → full deterministic line."""
+    ev = FeedEvent(
+        date=None, address="26 Reid St", unit_number="Unit 8",
+        kind="listing_status",
+        fact_text="asking $1,200, 38 days on market; since listing: 8 leads, 4 showings completed, 0 applications",
+        state="standing", source="leasing", key="leasing:1:status",
+        metadata={
+            "asking": "$1,200",
+            "days_on_market": 38,
+            "leads": 8,
+            "showings_completed": 4,
+            "applications_received": 0,
+        },
+    )
+    line = _build_listing_line(ev)
+    assert line == (
+        "26 Reid St - Unit 8 is listed at $1,200"
+        " \u2014 38 days on market, 8 leads, 4 showings, 0 applications."
+    )
+
+
+def test_build_listing_line_missing_counts_omitted():
+    """Counts that are None are omitted entirely — no 'None' in output."""
+    ev = FeedEvent(
+        date=None, address="10 Elm St", unit_number="A",
+        kind="listing_status",
+        fact_text="asking $950, 5 days on market",
+        state="standing", source="leasing", key="leasing:2:status",
+        metadata={
+            "asking": "$950",
+            "days_on_market": 5,
+            # leads, showings_completed, applications_received all absent
+        },
+    )
+    line = _build_listing_line(ev)
+    assert line == "10 Elm St - A is listed at $950 \u2014 5 days on market."
+    assert "None" not in line
+
+
+def test_build_listing_line_singular_counts():
+    """Singular forms for 1 day, 1 lead, 1 showing, 1 application."""
+    ev = FeedEvent(
+        date=None, address="5 Oak Ave", unit_number="",
+        kind="listing_status",
+        fact_text="asking $800, 1 day on market; since listing: 1 lead, 1 showing completed, 1 application",
+        state="standing", source="leasing", key="leasing:3:status",
+        metadata={
+            "asking": "$800",
+            "days_on_market": 1,
+            "leads": 1,
+            "showings_completed": 1,
+            "applications_received": 1,
+        },
+    )
+    line = _build_listing_line(ev)
+    assert line == (
+        "5 Oak Ave is listed at $800"
+        " \u2014 1 day on market, 1 lead, 1 showing, 1 application."
+    )
+
+
+def test_build_listing_line_no_metadata_returns_none():
+    """No metadata → returns None (graceful fallback)."""
+    ev = FeedEvent(
+        date=None, address="99 Pine", unit_number="",
+        kind="listing_status",
+        fact_text="listed",
+        state="standing", source="leasing", key="leasing:4:status",
+        metadata=None,
+    )
+    assert _build_listing_line(ev) is None
+
+
+# =====================================================================
+# enrich_structured_note — listing_status line replacement
+# =====================================================================
+
+def test_enrich_replaces_listing_status_line():
+    """Model's line is replaced with deterministic text for listing_status."""
+    watching = [FeedEvent(
+        date=None, address="26 Reid St", unit_number="Unit 8",
+        kind="listing_status",
+        fact_text="asking $1,200, 38 days on market; since listing: 8 leads, 4 showings completed, 0 applications",
+        state="standing", source="leasing", key="leasing:1:status",
+        metadata={
+            "asking": "$1,200",
+            "days_on_market": 38,
+            "leads": 8,
+            "showings_completed": 4,
+            "applications_received": 0,
+        },
+    )]
+    ai_result = {
+        "intro": "Quiet month.",
+        "timeline": [],
+        "still_open": [{"ref": "w1", "line": "Unit 8 is listed at $1,200 with 38 days on market."}],
+    }
+    result = enrich_structured_note(ai_result, [], watching)
+    entry = result["still_open"][0]
+    assert entry["line"] == (
+        "26 Reid St - Unit 8 is listed at $1,200"
+        " \u2014 38 days on market, 8 leads, 4 showings, 0 applications."
+    )
+
+
+def test_enrich_replaces_even_when_model_included_counts():
+    """Model's line is replaced even if it already included counts."""
+    watching = [FeedEvent(
+        date=None, address="26 Reid St", unit_number="Unit 8",
+        kind="listing_status",
+        fact_text="asking $1,200, 38 days on market; since listing: 8 leads, 4 showings completed, 0 applications",
+        state="standing", source="leasing", key="leasing:1:status",
+        metadata={
+            "asking": "$1,200",
+            "days_on_market": 38,
+            "leads": 8,
+            "showings_completed": 4,
+            "applications_received": 0,
+        },
+    )]
+    ai_result = {
+        "intro": "",
+        "timeline": [],
+        "still_open": [{
+            "ref": "w1",
+            "line": "26 Reid St - Unit 8 is listed at $1,200 — 38 days on market, 8 leads, 4 showings, 0 applications.",
+        }],
+    }
+    result = enrich_structured_note(ai_result, [], watching)
+    entry = result["still_open"][0]
+    # Deterministic line is identical — still replaced, not passed through
+    assert entry["line"] == (
+        "26 Reid St - Unit 8 is listed at $1,200"
+        " \u2014 38 days on market, 8 leads, 4 showings, 0 applications."
+    )
+
+
+def test_enrich_non_listing_watching_untouched():
+    """Non-listing_status watching entries keep the model's line."""
+    watching = [FeedEvent(
+        date=None, address="10 Elm St", unit_number="A",
+        kind="open_work_order",
+        fact_text="HVAC repair pending",
+        state="open", source="mason", key="mason:99",
+        since="2026-10-01",
+    )]
+    ai_result = {
+        "intro": "",
+        "timeline": [],
+        "still_open": [{"ref": "w1", "line": "HVAC repair is pending."}],
+    }
+    result = enrich_structured_note(ai_result, [], watching)
+    assert result["still_open"][0]["line"] == "HVAC repair is pending."

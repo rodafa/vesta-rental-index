@@ -1630,6 +1630,40 @@ class TestBackfillGeneratedNote:
         wo_pos = note.index("What We're Watching:")
         assert st_pos < wo_pos
 
+    def test_listing_status_deterministic_in_generated_note(self):
+        """listing_status watching line carries counts in generated_note."""
+        from comms.feed import FeedEvent
+        from comms.services import _build_single_portfolio_generated_note
+
+        watching = [FeedEvent(
+            date=None, address="26 Reid St", unit_number="Unit 8",
+            kind="listing_status",
+            fact_text="asking $1,200, 38 days on market; since listing: 8 leads, 4 showings completed, 0 applications",
+            state="standing", source="leasing", key="leasing:1:status",
+            metadata={
+                "asking": "$1,200",
+                "days_on_market": 38,
+                "leads": 8,
+                "showings_completed": 4,
+                "applications_received": 0,
+            },
+        )]
+        section = {
+            "feed_events": [],
+            "watching_events": watching,
+        }
+        ai = {
+            "intro": "",
+            "timeline": [],
+            "still_open": [{"ref": "w1", "line": "Unit 8 listed at $1,200 with 38 DOM."}],
+        }
+        note = _build_single_portfolio_generated_note(ai, section)
+        assert "8 leads" in note
+        assert "4 showings" in note
+        assert "0 applications" in note
+        assert "38 days on market" in note
+        assert "$1,200" in note
+
 
 class TestStatementHabitGuard:
     """_strip_statement_habit_entries drops only the exact statement sentence."""
