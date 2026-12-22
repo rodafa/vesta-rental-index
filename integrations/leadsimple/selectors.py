@@ -22,10 +22,35 @@ from .services import (
     match_to_units,
     _get_process_type_id,
 )
-from .stage_map import get_stage_framing
+from .stage_map import INTENTIONALLY_UNMAPPED_STAGES, get_stage_framing
 from .step_map import get_surfaced_fragments
 
 logger = logging.getLogger(__name__)
+
+
+def _check_unknown_stage(pt_id, stage_name, proc_id, seen):
+    """
+    Log a warning if (pt_id, stage_name) is not in STAGE_FRAMING and not
+    intentionally unmapped.  Adds to *seen* set; returns True if unknown.
+
+    Called from any code path that applies the stage framing gate.
+    """
+    if not stage_name:
+        return False
+    pair = (pt_id, stage_name)
+    if pair in INTENTIONALLY_UNMAPPED_STAGES:
+        return False
+    if pair not in seen:
+        seen.add(pair)
+        logger.warning(
+            f"leadsimple_unknown_stage pt={pt_id} stage={stage_name!r} process={proc_id}",
+            extra={
+                "process_type_id": pt_id,
+                "stage_name": stage_name,
+                "process_id": proc_id,
+            },
+        )
+    return True
 
 
 def get_portfolio_pipeline_data(
@@ -115,6 +140,7 @@ def get_portfolio_pipeline_data(
     window_end = datetime.combine(period_end, time(23, 59, 59, 999999), tzinfo=ET)
 
     tasks_idx = prefetched_tasks_index or {}
+    unknown_stages: set[tuple[str, str]] = set()
     by_category = {}
     for proc in portfolio_processes:
         cat = proc.get("category", "unknown")
@@ -124,6 +150,7 @@ def get_portfolio_pipeline_data(
         # Stage framing gate — no framing = omit from note
         status_line = get_stage_framing(pt_id, stage_name)
         if status_line is None:
+            _check_unknown_stage(pt_id, stage_name, proc.get("id", ""), unknown_stages)
             continue
 
         # Activity band — coarse label, never raw counts
@@ -165,6 +192,18 @@ def get_portfolio_pipeline_data(
             "activity_band": activity_band,
             "surfaced_fragments": fragments,
         })
+
+    if unknown_stages:
+        stages_list = [
+            {"pt": pt, "stage": sn} for pt, sn in sorted(unknown_stages)
+        ]
+        logger.warning(
+            f"leadsimple_unknown_stages_summary count={len(unknown_stages)} stages={stages_list}",
+            extra={
+                "count": len(unknown_stages),
+                "stages": stages_list,
+            },
+        )
 
     return {
         "processes_by_category": by_category,

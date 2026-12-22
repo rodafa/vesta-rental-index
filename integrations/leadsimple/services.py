@@ -10,7 +10,7 @@ from datetime import date, datetime, time
 
 import zoneinfo
 
-from integrations.leadsimple.stage_map import RESOLVED_STAGES
+from integrations.leadsimple.stage_map import INTENTIONALLY_UNMAPPED_STAGES, RESOLVED_STAGES
 from integrations.utils import normalize_address
 
 logger = logging.getLogger(__name__)
@@ -412,13 +412,6 @@ def filter_for_weekly(classified, period_start, period_end):
 # Stage exclusions
 # ---------------------------------------------------------------------------
 
-_ISSUES_UUID = "98e21401-58d3-4a6a-b6b0-f22dd11dc831"
-_EXCLUDED_ISSUE_STAGES = frozenset({
-    "Issue Type - Maintenance",
-    "Issue Type - HVAC Filter",
-    "Issue Type - Other",
-})
-
 
 def _get_process_type_id(proc):
     """Extract process_type UUID from a process dict."""
@@ -430,19 +423,15 @@ def filter_excluded_stages(processes):
     """
     Remove processes at hard-excluded stages.
 
-    Currently excludes:
-    - Issues → Maintenance stage (handled by PropertyMeld)
-    - Issues → HVAC Filter stage (routine, non-reportable)
-
+    Reads from INTENTIONALLY_UNMAPPED_STAGES (defined in stage_map.py).
     All other processes pass through unchanged.
     """
     result = []
     for proc in processes:
         pt_id = _get_process_type_id(proc)
-        if pt_id == _ISSUES_UUID:
-            stage_name = (proc.get("stage") or {}).get("name", "")
-            if stage_name in _EXCLUDED_ISSUE_STAGES:
-                continue
+        stage_name = (proc.get("stage") or {}).get("name", "")
+        if (pt_id, stage_name) in INTENTIONALLY_UNMAPPED_STAGES:
+            continue
         result.append(proc)
     return result
 

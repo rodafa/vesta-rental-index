@@ -152,6 +152,15 @@ RESOLVED_STAGES: frozenset[tuple[str, str]] = frozenset({
 })
 
 
+# Stages that are intentionally NOT in STAGE_FRAMING and should never
+# trigger an unknown-stage warning.  filter_excluded_stages() reads this.
+INTENTIONALLY_UNMAPPED_STAGES: frozenset[tuple[str, str]] = frozenset({
+    (_ISSUES_UUID, "Issue Type - Maintenance"),
+    (_ISSUES_UUID, "Issue Type - HVAC Filter"),
+    (_ISSUES_UUID, "Issue Type - Other"),
+})
+
+
 def get_stage_framing(process_type_uuid: str, stage_name: str) -> str | None:
     """
     Look up the plain-English framing for a process at a given stage.

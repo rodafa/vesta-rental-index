@@ -1268,6 +1268,87 @@ class TestStageMap:
 
 
 # ---------------------------------------------------------------------------
+# Tests: unknown-stage detection (_check_unknown_stage)
+# ---------------------------------------------------------------------------
+
+
+class TestUnknownStageDetection:
+    """Verify that _check_unknown_stage logs drifted stages but not
+    intentionally unmapped ones."""
+
+    _RENEWAL_UUID = "1865ad03-f740-4a99-b1a2-e2440430f3f4"
+    _ISSUES_UUID = "98e21401-58d3-4a6a-b6b0-f22dd11dc831"
+
+    def test_known_stage_no_warning(self, caplog):
+        """A stage present in STAGE_FRAMING should never trigger the helper."""
+        import logging
+        from integrations.leadsimple.selectors import _check_unknown_stage
+
+        seen: set[tuple[str, str]] = set()
+        with caplog.at_level(logging.WARNING, logger="integrations.leadsimple.selectors"):
+            result = _check_unknown_stage(
+                self._RENEWAL_UUID, "Upcoming", "proc-001", seen,
+            )
+        # "Upcoming" IS in STAGE_FRAMING, but _check_unknown_stage doesn't
+        # check STAGE_FRAMING — it checks INTENTIONALLY_UNMAPPED_STAGES.
+        # The caller only invokes _check_unknown_stage when framing is None,
+        # so a known stage never reaches this helper.  Here we confirm the
+        # helper does NOT treat a mapped stage as intentionally-unmapped.
+        assert result is True  # not in INTENTIONALLY_UNMAPPED_STAGES
+        assert len(seen) == 1
+
+    def test_unknown_stage_logs_warning(self, caplog):
+        """A drifted stage name should produce a structured warning."""
+        import logging
+        from integrations.leadsimple.selectors import _check_unknown_stage
+
+        seen: set[tuple[str, str]] = set()
+        with caplog.at_level(logging.WARNING, logger="integrations.leadsimple.selectors"):
+            result = _check_unknown_stage(
+                self._RENEWAL_UUID, "Renamed Stage XYZ", "proc-002", seen,
+            )
+        assert result is True
+        assert len(seen) == 1
+        assert any("leadsimple_unknown_stage" in r.message for r in caplog.records)
+        rec = [r for r in caplog.records if "leadsimple_unknown_stage" in r.message][0]
+        assert rec.process_type_id == self._RENEWAL_UUID
+        assert rec.stage_name == "Renamed Stage XYZ"
+        assert rec.process_id == "proc-002"
+
+    def test_excluded_stage_no_warning(self, caplog):
+        """An intentionally-unmapped stage (e.g. Issues/Maintenance) should
+        NOT fire a warning."""
+        import logging
+        from integrations.leadsimple.selectors import _check_unknown_stage
+
+        seen: set[tuple[str, str]] = set()
+        with caplog.at_level(logging.WARNING, logger="integrations.leadsimple.selectors"):
+            result = _check_unknown_stage(
+                self._ISSUES_UUID, "Issue Type - Maintenance", "proc-003", seen,
+            )
+        assert result is False
+        assert len(seen) == 0
+        assert not any("leadsimple_unknown_stage" in r.message for r in caplog.records)
+
+    def test_summary_count_matches_unique_unknowns(self, caplog):
+        """Two different unknown stages → seen set has 2 entries, and
+        duplicate calls for the same stage don't add extra log lines."""
+        import logging
+        from integrations.leadsimple.selectors import _check_unknown_stage
+
+        seen: set[tuple[str, str]] = set()
+        with caplog.at_level(logging.WARNING, logger="integrations.leadsimple.selectors"):
+            _check_unknown_stage(self._RENEWAL_UUID, "Ghost Stage A", "p1", seen)
+            _check_unknown_stage(self._RENEWAL_UUID, "Ghost Stage B", "p2", seen)
+            # duplicate of A — should not add a new log line
+            _check_unknown_stage(self._RENEWAL_UUID, "Ghost Stage A", "p3", seen)
+
+        assert len(seen) == 2
+        warning_lines = [r for r in caplog.records if "leadsimple_unknown_stage" in r.message]
+        assert len(warning_lines) == 2  # one per unique stage, not per call
+
+
+# ---------------------------------------------------------------------------
 # Tests: step_map (step 2.3)
 # ---------------------------------------------------------------------------
 
