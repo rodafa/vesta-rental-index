@@ -10,7 +10,11 @@ from datetime import date, datetime, time
 
 import zoneinfo
 
-from integrations.leadsimple.stage_map import INTENTIONALLY_UNMAPPED_STAGES, RESOLVED_STAGES
+from integrations.leadsimple.stage_map import (
+    INTENTIONALLY_UNMAPPED_STAGES,
+    REPORT_ONCE_STAGES,
+    RESOLVED_STAGES,
+)
 from integrations.utils import normalize_address
 
 logger = logging.getLogger(__name__)
@@ -250,6 +254,8 @@ def _is_standing(process, category, pt_id, stage_name):
         return False
     if (pt_id, stage_name) in RESOLVED_STAGES:
         return False
+    if (pt_id, stage_name) in REPORT_ONCE_STAGES:
+        return False
     if stage_name in PRE_START_STAGES:
         return False
     if "evict" in stage_name.lower():
@@ -293,6 +299,12 @@ def is_reportable(process, tasks_index, period_start_et, period_end_et):
     # _is_standing already rejects resolved stages internally)
     if _is_standing(process, category, pt_id, stage_name):
         return "standing"
+
+    # Report-once stages: only reportable when closed in this period.
+    # The closed_in_period check already ran above; if we reach here,
+    # closed_at was outside the period or None → not reportable.
+    if (pt_id, stage_name) in REPORT_ONCE_STAGES:
+        return ""
 
     # Resolved stages: residual task activity should not pull the process
     # back into the note.
@@ -452,7 +464,7 @@ MILESTONE_GATES = {
     _MARKETING_UUID: frozenset({
         "Going Live",
         "Property Listed - Weekly Owner Updates",
-        "45+ DOM Listed Properties",
+        "30+ DOM Listed Properties",
     }),
 }
 

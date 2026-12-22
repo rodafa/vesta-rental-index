@@ -1071,7 +1071,7 @@ class TestIsReportable:
             "created_at": "2026-04-01T10:00:00Z",  # outside period
             "closed_at": None,
             "process_type": {"id": "75d01712-66f5-44fe-9595-f571e2449896"},
-            "stage": {"name": "Payment Made in Full - During 5-Day Notice"},
+            "stage": {"name": "Payment Made in Full - 6th and 12th"},
         }
         tasks = [_make_task("t1", "p1", completed_at="2026-05-10T14:00:00Z")]
         index = self.build_tasks_index(tasks)
@@ -1091,6 +1091,152 @@ class TestIsReportable:
         tasks = [_make_task("t1", "p1", completed_at="2026-05-10T14:00:00Z")]
         index = self.build_tasks_index(tasks)
         assert self.is_reportable(proc, index, self.start, self.end)
+
+    # -- REPORT_ONCE_STAGES tests (D) --
+
+    def test_pif_closed_in_period_reportable(self):
+        """PIF stage with closed_at inside period IS reportable."""
+        proc = {
+            "id": "p1",
+            "category": "late_rent",
+            "target": frozenset({"monthly"}),
+            "created_at": "2026-04-01T10:00:00Z",
+            "closed_at": "2026-05-15T10:00:00Z",  # inside period
+            "process_type": {"id": "75d01712-66f5-44fe-9595-f571e2449896"},
+            "stage": {"name": "Payment Made in Full - 6th and 12th"},
+        }
+        result = self.is_reportable(proc, {}, self.start, self.end)
+        assert result == "closed_in_period"
+
+    def test_pif_closed_prior_month_not_reportable(self):
+        """PIF stage with closed_at in a prior month is NOT reportable."""
+        proc = {
+            "id": "p1",
+            "category": "late_rent",
+            "target": frozenset({"monthly"}),
+            "created_at": "2026-03-01T10:00:00Z",
+            "closed_at": "2026-04-20T10:00:00Z",  # prior month
+            "process_type": {"id": "75d01712-66f5-44fe-9595-f571e2449896"},
+            "stage": {"name": "Payment Made in Full - After the 12th"},
+        }
+        result = self.is_reportable(proc, {}, self.start, self.end)
+        assert not result
+
+    def test_pif_closed_at_none_not_reportable_not_standing(self):
+        """PIF stage with closed_at=None: not reportable and not standing."""
+        from integrations.leadsimple.services import _is_standing
+
+        proc = {
+            "id": "p1",
+            "category": "late_rent",
+            "target": frozenset({"monthly"}),
+            "created_at": "2026-04-01T10:00:00Z",
+            "closed_at": None,
+            "process_type": {"id": "75d01712-66f5-44fe-9595-f571e2449896"},
+            "stage": {"name": "Payment Made in Full - 6th and 12th"},
+        }
+        # Not reportable
+        result = self.is_reportable(proc, {}, self.start, self.end)
+        assert not result
+        # Not standing
+        assert not _is_standing(
+            proc, "late_rent",
+            "75d01712-66f5-44fe-9595-f571e2449896",
+            "Payment Made in Full - 6th and 12th",
+        )
+
+    def test_move_out_canceled_closed_in_period_reportable(self):
+        """Move Out Canceled with closed_at in period IS reportable."""
+        proc = {
+            "id": "p1",
+            "category": "move_out",
+            "target": frozenset({"monthly"}),
+            "created_at": "2026-04-01T10:00:00Z",
+            "closed_at": "2026-05-10T10:00:00Z",
+            "process_type": {"id": "e0dfad31-5459-4578-a0a1-b062180e769b"},
+            "stage": {"name": "Move Out Canceled"},
+        }
+        result = self.is_reportable(proc, {}, self.start, self.end)
+        assert result == "closed_in_period"
+
+    def test_move_out_canceled_closed_prior_month_not_reportable(self):
+        """Move Out Canceled with closed_at in prior month is NOT reportable."""
+        from integrations.leadsimple.services import _is_standing
+
+        proc = {
+            "id": "p1",
+            "category": "move_out",
+            "target": frozenset({"monthly"}),
+            "created_at": "2026-03-01T10:00:00Z",
+            "closed_at": "2026-04-15T10:00:00Z",
+            "process_type": {"id": "e0dfad31-5459-4578-a0a1-b062180e769b"},
+            "stage": {"name": "Move Out Canceled"},
+        }
+        result = self.is_reportable(proc, {}, self.start, self.end)
+        assert not result
+        # Also confirm _is_standing returns False (closed_at is set)
+        assert not _is_standing(
+            proc, "move_out",
+            "e0dfad31-5459-4578-a0a1-b062180e769b",
+            "Move Out Canceled",
+        )
+
+    def test_canceled_move_in_closed_in_period_reportable(self):
+        """Tenant Canceled Move In with closed_at in period IS reportable."""
+        proc = {
+            "id": "p1",
+            "category": "move_in",
+            "target": frozenset({"monthly"}),
+            "created_at": "2026-04-01T10:00:00Z",
+            "closed_at": "2026-05-20T10:00:00Z",
+            "process_type": {"id": "864f1bf2-53c8-4135-9196-9f6ecf15cf16"},
+            "stage": {"name": "Tenant Canceled Move In"},
+        }
+        result = self.is_reportable(proc, {}, self.start, self.end)
+        assert result == "closed_in_period"
+
+    def test_move_out_canceled_null_closed_not_standing(self):
+        """Move Out Canceled with closed_at=None must NOT be standing."""
+        from integrations.leadsimple.services import _is_standing
+
+        proc = {
+            "id": "p1",
+            "category": "move_out",
+            "target": frozenset({"monthly"}),
+            "created_at": "2026-04-01T10:00:00Z",
+            "closed_at": None,
+            "process_type": {"id": "e0dfad31-5459-4578-a0a1-b062180e769b"},
+            "stage": {"name": "Move Out Canceled"},
+        }
+        assert not _is_standing(
+            proc, "move_out",
+            "e0dfad31-5459-4578-a0a1-b062180e769b",
+            "Move Out Canceled",
+        )
+        # Also not reportable via is_reportable
+        result = self.is_reportable(proc, {}, self.start, self.end)
+        assert not result
+
+    def test_tenant_termination_eviction_is_standing(self):
+        """Open Tenant Termination at Eviction stage IS standing."""
+        from integrations.leadsimple.services import _is_standing
+
+        proc = {
+            "id": "p1",
+            "category": "move_out",
+            "target": frozenset({"monthly"}),
+            "created_at": "2026-04-01T10:00:00Z",
+            "closed_at": None,
+            "process_type": {"id": "1995357a-d9da-415e-9aa6-dd9d060f651c"},
+            "stage": {"name": "Eviction"},
+        }
+        assert _is_standing(
+            proc, "move_out",
+            "1995357a-d9da-415e-9aa6-dd9d060f651c",
+            "Eviction",
+        )
+        result = self.is_reportable(proc, {}, self.start, self.end)
+        assert result == "standing"
 
 
 class TestFilterForMonthlyWithTasks:
@@ -1265,6 +1411,88 @@ class TestStageMap:
         # Maintenance is excluded by filter_excluded_stages, but even if
         # it weren't, it has no framing entry
         assert result is None
+
+    # -- A: new framing entries --
+
+    def test_tenant_termination_eviction_framing(self):
+        from integrations.leadsimple.stage_map import get_stage_framing
+
+        result = get_stage_framing(
+            "1995357a-d9da-415e-9aa6-dd9d060f651c", "Eviction"
+        )
+        assert result is not None
+        assert "eviction" in result.lower()
+
+    def test_late_rent_housing_assistance_framing(self):
+        from integrations.leadsimple.stage_map import get_stage_framing
+
+        result = get_stage_framing(
+            "75d01712-66f5-44fe-9595-f571e2449896", "Housing Assistance Issue"
+        )
+        assert result is not None
+        assert "housing" in result.lower()
+
+    def test_move_out_canceled_framing(self):
+        from integrations.leadsimple.stage_map import get_stage_framing
+
+        primary = get_stage_framing(
+            "e0dfad31-5459-4578-a0a1-b062180e769b", "Move Out Canceled"
+        )
+        legacy = get_stage_framing(
+            "8311a377-6d68-48a0-855d-145fd1380ff4", "Move Out Canceled"
+        )
+        assert primary is not None
+        assert legacy is not None
+        assert primary == legacy
+
+    def test_move_in_new_stages_framing(self):
+        from integrations.leadsimple.stage_map import get_stage_framing
+
+        uuid = "864f1bf2-53c8-4135-9196-9f6ecf15cf16"
+        assert get_stage_framing(uuid, "Tenant Moved: HACA / Vouchers") is not None
+        assert get_stage_framing(uuid, "Tenant Canceled Move In") is not None
+        assert get_stage_framing(uuid, "Owner Canceled Move In") is not None
+
+    # -- B: rename 45+ DOM → 30+ DOM --
+
+    def test_marketing_30_dom_framing(self):
+        from integrations.leadsimple.stage_map import get_stage_framing
+
+        uuid = "942fa5d5-6fc6-4495-8c94-bdb311525172"
+        result = get_stage_framing(uuid, "30+ DOM Listed Properties")
+        assert result is not None
+        assert "30 days" in result
+        # Old name must be gone
+        assert get_stage_framing(uuid, "45+ DOM Listed Properties") is None
+
+    # -- C: dead entries removed --
+
+    def test_dead_entries_removed(self):
+        from integrations.leadsimple.stage_map import get_stage_framing
+
+        dead = [
+            ("7e16b91a-bb9c-447e-937d-db3ce45f9588", "Collecting Information"),
+            ("864f1bf2-53c8-4135-9196-9f6ecf15cf16", "Handoff"),
+            ("864f1bf2-53c8-4135-9196-9f6ecf15cf16", "Payment Pending - HACA / Vouchers"),
+            ("75d01712-66f5-44fe-9595-f571e2449896", "Non Payment - See Notes"),
+            ("75d01712-66f5-44fe-9595-f571e2449896", "Payment Made in Full - After 5 Day Notice"),
+            ("75d01712-66f5-44fe-9595-f571e2449896", "Payment Made in Full - During 5-Day Notice"),
+            ("e0dfad31-5459-4578-a0a1-b062180e769b", "Breaking Lease"),
+        ]
+        for uuid, stage in dead:
+            assert get_stage_framing(uuid, stage) is None, f"Dead entry still present: {stage}"
+
+    # -- D: PIF framing entries --
+
+    def test_pif_framing(self):
+        from integrations.leadsimple.stage_map import get_stage_framing
+
+        uuid = "75d01712-66f5-44fe-9595-f571e2449896"
+        r1 = get_stage_framing(uuid, "Payment Made in Full - 6th and 12th")
+        r2 = get_stage_framing(uuid, "Payment Made in Full - After the 12th")
+        assert r1 is not None
+        assert r2 is not None
+        assert r1 == r2  # same framing text
 
 
 # ---------------------------------------------------------------------------
@@ -1534,6 +1762,36 @@ class TestMilestoneGates:
         )
         result = apply_milestone_gates([proc])
         assert len(result) == 0
+
+    def test_marketing_30_dom_gate(self):
+        """30+ DOM passes the marketing milestone gate; old 45+ does not."""
+        from integrations.leadsimple.services import apply_milestone_gates
+
+        proc_30 = _make_process(
+            process_id="mkt-30dom-001",
+            process_type_id="942fa5d5-6fc6-4495-8c94-bdb311525172",
+            process_type_name="03 Property Marketing Process",
+            stage_name="30+ DOM Listed Properties",
+            stage_status="working",
+            created_at="2026-05-10T10:00:00Z",
+            closed_at=None,
+            address="100 Test St",
+            unit_number=None,
+        )
+        assert len(apply_milestone_gates([proc_30])) == 1
+
+        proc_45 = _make_process(
+            process_id="mkt-45dom-001",
+            process_type_id="942fa5d5-6fc6-4495-8c94-bdb311525172",
+            process_type_name="03 Property Marketing Process",
+            stage_name="45+ DOM Listed Properties",
+            stage_status="working",
+            created_at="2026-05-10T10:00:00Z",
+            closed_at=None,
+            address="100 Test St",
+            unit_number=None,
+        )
+        assert len(apply_milestone_gates([proc_45])) == 0
 
     def test_non_gated_type_passes_all_stages(self):
         from integrations.leadsimple.services import apply_milestone_gates

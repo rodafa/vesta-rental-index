@@ -57,15 +57,16 @@ STAGE_FRAMING: dict[tuple[str, str], str] = {
 
     # ── 08 Move Out ───────────────────────────────────────────────────
     (_MOVE_OUT_UUID, "Scheduling - Pre Move Out"): "a move-out is scheduled and we're preparing for it",
-    (_MOVE_OUT_UUID, "Breaking Lease"): "the resident is ending the lease early; we're managing the transition",
     (_MOVE_OUT_UUID, "Post Move Out"): "the resident has moved out and we're moving into turnover",
     (_MOVE_OUT_UUID, "Tenant Moved Out - Move Out 100% Done"): "the move-out is complete",
+    (_MOVE_OUT_UUID, "Move Out Canceled"): "the planned move-out was canceled; the resident is staying",
 
     # ── 09 Move Outs legacy ───────────────────────────────────────────
     (_MOVE_OUT_LEGACY_UUID, "Scheduling - Pre Move Out"): "a move-out is scheduled and we're preparing for it",
     (_MOVE_OUT_LEGACY_UUID, "30 Days or less to move out"): "a move-out is approaching within 30 days and we're preparing",
     (_MOVE_OUT_LEGACY_UUID, "Post Move Out"): "the resident has moved out and we're moving into turnover",
     (_MOVE_OUT_LEGACY_UUID, "Deposited Resolved Tenant 100% Closed Out"): "the move-out is complete and the deposit has been resolved",
+    (_MOVE_OUT_LEGACY_UUID, "Move Out Canceled"): "the planned move-out was canceled; the resident is staying",
 
     # ── Issues (exclude Maintenance/HVAC Filter/Other via filter_excluded_stages) ──
     (_ISSUES_UUID, "Issue Type - Payment Agreement"): "we've arranged a payment agreement with the resident",
@@ -81,15 +82,15 @@ STAGE_FRAMING: dict[tuple[str, str], str] = {
 
     # ── 05 Move Ins ───────────────────────────────────────────────────
     (_MOVE_IN_UUID, "Pre Move In"): "we're preparing for the resident's move-in",
-    (_MOVE_IN_UUID, "Handoff"): "we're coordinating the move-in handoff",
-    (_MOVE_IN_UUID, "Payment Pending - HACA / Vouchers"): "we're completing the final move-in steps, including any housing-voucher items",
     (_MOVE_IN_UUID, "Tenant Moved In"): "the new resident has moved in",
+    (_MOVE_IN_UUID, "Tenant Moved: HACA / Vouchers"): "the new resident has moved in; the housing voucher payment is being finalized",
+    (_MOVE_IN_UUID, "Tenant Canceled Move In"): "the incoming tenant canceled before move-in",
+    (_MOVE_IN_UUID, "Owner Canceled Move In"): "the move-in was canceled at the owner's direction",
 
     # ── 01 Owner Onboarding ──────────────────────────────────────────
     (_OWNER_ONBOARDING_UUID, "Onboarding"): "we're onboarding the property and getting everything set up",
 
     # ── 02 Property Onboarding ───────────────────────────────────────
-    (_PROPERTY_ONBOARDING_UUID, "Collecting Information"): "we're gathering the information needed to bring the property under management",
     (_PROPERTY_ONBOARDING_UUID, "Tenant Onboarding"): "we're onboarding the in-place resident",
     (_PROPERTY_ONBOARDING_UUID, "Vacant Onboarding"): "we're preparing the vacant property to bring it to market",
     (_PROPERTY_ONBOARDING_UUID, "Property Onboarded"): "the property is fully onboarded",
@@ -98,7 +99,7 @@ STAGE_FRAMING: dict[tuple[str, str], str] = {
     (_MARKETING_UUID, "Punch List Needed"): "the property needs punch-list work before marketing, which we're coordinating",
     (_MARKETING_UUID, "Going Live"): "we're preparing to bring the listing live",
     (_MARKETING_UUID, "Property Listed - Weekly Owner Updates"): "the property is listed and actively marketed",
-    (_MARKETING_UUID, "45+ DOM Listed Properties"): "the property has been on the market over 45 days; we're reviewing pricing and the listing to improve results",
+    (_MARKETING_UUID, "30+ DOM Listed Properties"): "the property has been on the market over 30 days; we're reviewing pricing and the listing to improve results",
 
     # ── 04 Applications ──────────────────────────────────────────────
     (_APPLICATION_UUID, "Pending Owner Approval"): "an approved applicant is awaiting your decision",
@@ -108,10 +109,10 @@ STAGE_FRAMING: dict[tuple[str, str], str] = {
     # ── 07 Late Rent ─────────────────────────────────────────────────
     (_LATE_RENT_UUID, "Late Rent - 5 Day Notice"): "rent is past due and we've served the required notice",
     (_LATE_RENT_UUID, "Negotiated Payment Agreement"): "we've arranged a payment agreement to bring the account current",
-    (_LATE_RENT_UUID, "Non Payment - See Notes"): "the account remains unpaid and we're determining next steps",
     (_LATE_RENT_UUID, "Eviction"): "we've begun the eviction process and will keep you updated",
-    (_LATE_RENT_UUID, "Payment Made in Full - During 5-Day Notice"): "the past-due rent has been paid in full",
-    (_LATE_RENT_UUID, "Payment Made in Full - After 5 Day Notice"): "the past-due rent has been paid in full",
+    (_LATE_RENT_UUID, "Housing Assistance Issue"): "rent is delayed pending a housing assistance payment issue",
+    (_LATE_RENT_UUID, "Payment Made in Full - 6th and 12th"): "rent was late and was paid in full after the required notice",
+    (_LATE_RENT_UUID, "Payment Made in Full - After the 12th"): "rent was late and was paid in full after the required notice",
     (_LATE_RENT_UUID, "Balance Still Due - Surviving Until Next Month"): "a partial balance remains and is being carried into next month",
 
     # ── 10 Property Off Boarding ─────────────────────────────────────
@@ -122,6 +123,7 @@ STAGE_FRAMING: dict[tuple[str, str], str] = {
 
     # -- Tenant Termination --
     (_TENANT_TERMINATION_UUID, "Early Termination / Breaking Lease"): "the resident is ending their lease early and we're preparing for turnover",
+    (_TENANT_TERMINATION_UUID, "Eviction"): "an eviction is in progress following the lease termination",
     (_TENANT_TERMINATION_UUID, "Completed"): "the resident's early lease termination is complete",
 
     # -- Moved Out Still Paying --
@@ -138,8 +140,6 @@ STAGE_FRAMING: dict[tuple[str, str], str] = {
 # at one of these stages should only appear in the month it was created or
 # closed — not in later months due to residual task activity.
 RESOLVED_STAGES: frozenset[tuple[str, str]] = frozenset({
-    (_LATE_RENT_UUID, "Payment Made in Full - During 5-Day Notice"),
-    (_LATE_RENT_UUID, "Payment Made in Full - After 5 Day Notice"),
     (_LATE_RENT_UUID, "Payment Made in Full - 6th and 12th"),
     (_LATE_RENT_UUID, "Payment Made in Full - After the 12th"),
     (_MOVE_OUT_UUID, "Tenant Moved Out - Move Out 100% Done"),
@@ -158,6 +158,19 @@ INTENTIONALLY_UNMAPPED_STAGES: frozenset[tuple[str, str]] = frozenset({
     (_ISSUES_UUID, "Issue Type - Maintenance"),
     (_ISSUES_UUID, "Issue Type - HVAC Filter"),
     (_ISSUES_UUID, "Issue Type - Other"),
+})
+
+
+# Stages that should appear ONCE — in the month closed_at falls — and never
+# resurface.  is_reportable() and _is_standing() both check this set.
+# PIF stages are ALSO in RESOLVED_STAGES; that is intentional.
+REPORT_ONCE_STAGES: frozenset[tuple[str, str]] = frozenset({
+    (_LATE_RENT_UUID, "Payment Made in Full - 6th and 12th"),
+    (_LATE_RENT_UUID, "Payment Made in Full - After the 12th"),
+    (_MOVE_OUT_UUID, "Move Out Canceled"),
+    (_MOVE_OUT_LEGACY_UUID, "Move Out Canceled"),
+    (_MOVE_IN_UUID, "Tenant Canceled Move In"),
+    (_MOVE_IN_UUID, "Owner Canceled Move In"),
 })
 
 
