@@ -1238,6 +1238,57 @@ class TestIsReportable:
         result = self.is_reportable(proc, {}, self.start, self.end)
         assert result == "standing"
 
+    # -- REPORT_ONCE: Tenant Termination Cancelled --
+
+    def test_tenant_termination_cancelled_closed_in_period_reportable(self):
+        """Tenant Termination Cancelled with closed_at in period IS reportable."""
+        proc = {
+            "id": "p1",
+            "category": "tenant_termination",
+            "target": frozenset({"monthly"}),
+            "created_at": "2026-04-01T10:00:00Z",
+            "closed_at": "2026-05-18T10:00:00Z",
+            "process_type": {"id": "1995357a-d9da-415e-9aa6-dd9d060f651c"},
+            "stage": {"name": "Cancelled"},
+        }
+        result = self.is_reportable(proc, {}, self.start, self.end)
+        assert result == "closed_in_period"
+
+    def test_tenant_termination_cancelled_closed_prior_month_not_reportable(self):
+        """Tenant Termination Cancelled with closed_at in prior month is NOT reportable."""
+        proc = {
+            "id": "p1",
+            "category": "tenant_termination",
+            "target": frozenset({"monthly"}),
+            "created_at": "2026-03-01T10:00:00Z",
+            "closed_at": "2026-04-20T10:00:00Z",
+            "process_type": {"id": "1995357a-d9da-415e-9aa6-dd9d060f651c"},
+            "stage": {"name": "Cancelled"},
+        }
+        result = self.is_reportable(proc, {}, self.start, self.end)
+        assert not result
+
+    def test_tenant_termination_cancelled_null_closed_not_reportable_not_standing(self):
+        """Tenant Termination Cancelled with closed_at=None: not reportable and not standing."""
+        from integrations.leadsimple.services import _is_standing
+
+        proc = {
+            "id": "p1",
+            "category": "tenant_termination",
+            "target": frozenset({"monthly"}),
+            "created_at": "2026-04-01T10:00:00Z",
+            "closed_at": None,
+            "process_type": {"id": "1995357a-d9da-415e-9aa6-dd9d060f651c"},
+            "stage": {"name": "Cancelled"},
+        }
+        result = self.is_reportable(proc, {}, self.start, self.end)
+        assert not result
+        assert not _is_standing(
+            proc, "tenant_termination",
+            "1995357a-d9da-415e-9aa6-dd9d060f651c",
+            "Cancelled",
+        )
+
 
 class TestFilterForMonthlyWithTasks:
     """Test the tasks_index path of filter_for_monthly."""
@@ -1481,6 +1532,20 @@ class TestStageMap:
         ]
         for uuid, stage in dead:
             assert get_stage_framing(uuid, stage) is None, f"Dead entry still present: {stage}"
+
+    # -- E: Tenant Termination Cancelled framing --
+
+    def test_tenant_termination_cancelled_framing(self):
+        from integrations.leadsimple.stage_map import get_stage_framing
+
+        result = get_stage_framing(
+            "1995357a-d9da-415e-9aa6-dd9d060f651c", "Cancelled"
+        )
+        assert result is not None
+        assert result == (
+            "the resident's early lease termination was cancelled;"
+            " they are staying through the lease term"
+        )
 
     # -- D: PIF framing entries --
 

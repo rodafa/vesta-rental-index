@@ -125,6 +125,7 @@ STAGE_FRAMING: dict[tuple[str, str], str] = {
     (_TENANT_TERMINATION_UUID, "Early Termination / Breaking Lease"): "the resident is ending their lease early and we're preparing for turnover",
     (_TENANT_TERMINATION_UUID, "Eviction"): "an eviction is in progress following the lease termination",
     (_TENANT_TERMINATION_UUID, "Completed"): "the resident's early lease termination is complete",
+    (_TENANT_TERMINATION_UUID, "Cancelled"): "the resident's early lease termination was cancelled; they are staying through the lease term",
 
     # -- Moved Out Still Paying --
     (_MOVED_OUT_STILL_PAYING_UUID, "Moved Out Still Paying"): "the former resident has moved out and still owes a balance",
@@ -171,6 +172,7 @@ REPORT_ONCE_STAGES: frozenset[tuple[str, str]] = frozenset({
     (_MOVE_OUT_LEGACY_UUID, "Move Out Canceled"),
     (_MOVE_IN_UUID, "Tenant Canceled Move In"),
     (_MOVE_IN_UUID, "Owner Canceled Move In"),
+    (_TENANT_TERMINATION_UUID, "Cancelled"),
 })
 
 
