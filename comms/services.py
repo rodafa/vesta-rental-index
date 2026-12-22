@@ -968,7 +968,7 @@ def _owner_greeting_name(owner):
     return "there"
 
 
-from comms.feed import render_feed_block, render_watching_block, maintenance_fact_text, _humanize_category, build_maintenance_text_index  # noqa: E402
+from comms.feed import render_feed_block, render_watching_block, maintenance_fact_text, _humanize_category, build_maintenance_text_index, enrich_structured_note  # noqa: E402
 
 
 def _build_single_portfolio_prompt(section, period_start, as_of_date):
@@ -1117,7 +1117,9 @@ def _build_single_portfolio_prompt(section, period_start, as_of_date):
         "one entry per label, same order as Watching, no omissions, no "
         "merging. Each entry is ONE SENTENCE, MAX 20 WORDS. "
         "No explanation of vendor findings, no disputing a vendor's "
-        "conclusion, no history of prior visits.\n"
+        "conclusion, no history of prior visits. "
+        "For a deferred item, state the reason given in the fact "
+        "(e.g. owner declined, determined not necessary). Never omit it.\n"
         "An item in timeline must NOT be repeated in still_open.\n"
         "NEVER add parenthetical labels like \"(listing)\", \"(collections)\", "
         "\"(leasing)\", \"(vacancy)\", or \"(fireplace)\". If the Feed does not "
@@ -3083,7 +3085,11 @@ def generate_portfolio_notes(
                     "notes_html": notes_html,
                     "generated_note": generated_note,
                     "approved_generated_note": "",
-                    "structured_note": ai_result,
+                    "structured_note": enrich_structured_note(
+                        ai_result,
+                        section.get("feed_events", []),
+                        section.get("watching_events", []),
+                    ),
                     "status": "draft",
                     "validation_flags": validation_flags,
                 },

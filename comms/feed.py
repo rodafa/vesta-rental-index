@@ -880,19 +880,8 @@ def build_feed(events, period_start, period_end):
                 ev.date is not None
                 and period_start <= ev.date <= period_end
             ):
-                # Inside period: feed line + short watching pointer (no reason)
+                # Inside period: feed line only (ruling 12.22)
                 feed_by_key.setdefault(ev.key, ev)
-                watching_by_key.setdefault(ev.key, FeedEvent(
-                    date=None,
-                    address=ev.address,
-                    unit_number=ev.unit_number,
-                    kind=ev.kind,
-                    fact_text=short_desc,
-                    state="deferred",
-                    source=ev.source,
-                    key=ev.key,
-                    since=ev.date,
-                ))
             else:
                 # Outside period or no date: watching only, keep reason
                 pointer_text = short_desc
@@ -914,20 +903,8 @@ def build_feed(events, period_start, period_end):
             # Open items: depends on whether reported before or inside the month
             reported_date = ev.date
             if reported_date is not None and period_start <= reported_date <= period_end:
-                # Reported inside the month: dated line + short watching pointer
+                # Reported inside the month: feed line only (ruling 12.22)
                 feed_by_key.setdefault(ev.key, ev)
-                short_desc = _shorten(ev.fact_text.split(" | ")[0], 60)
-                watching_by_key.setdefault(ev.key, FeedEvent(
-                    date=None,
-                    address=ev.address,
-                    unit_number=ev.unit_number,
-                    kind=ev.kind,
-                    fact_text=short_desc,
-                    state="open",
-                    source=ev.source,
-                    key=ev.key,
-                    since=ev.since or reported_date,
-                ))
             else:
                 # Reported before the month (or no date): watching only
                 watching_by_key.setdefault(ev.key, FeedEvent(
@@ -941,6 +918,10 @@ def build_feed(events, period_start, period_end):
                     key=ev.key,
                     since=ev.since or ev.date,
                 ))
+
+    # Ruling 12.22: an item with a Feed event never appears in Watching
+    for k in feed_by_key:
+        watching_by_key.pop(k, None)
 
     # Sort feed ascending by date, then address, then key
     feed_events = sorted(
@@ -995,3 +976,57 @@ def render_watching_block(watching_events):
             parts.append(f" | since {ev.since}")
         lines.append("".join(parts))
     return "\n".join(lines)
+
+
+# ---------------------------------------------------------------------------
+# Structured-note enrichment (pure — no Django imports)
+# ---------------------------------------------------------------------------
+
+def enrich_structured_note(ai_result, feed_events, watching_events):
+    """Merge FeedEvent metadata into the AI's {ref, line} entries.
+
+    Returns a new dict with the same shape but each timeline/still_open
+    entry carries: ref, line, date, location, kind, key, source; and
+    for still_open: since and scheduled_date (since is null when
+    scheduled_date is set).
+    """
+    result = {"intro": ai_result.get("intro", "")}
+
+    enriched_timeline = []
+    for entry in ai_result.get("timeline", []):
+        ref = entry.get("ref", "")
+        idx = int(ref[1:]) - 1 if ref.startswith("e") and ref[1:].isdigit() else None
+        base = {"ref": ref, "line": entry.get("line", "")}
+        if idx is not None and 0 <= idx < len(feed_events):
+            ev = feed_events[idx]
+            base.update({
+                "date": ev.date,
+                "location": ev.location,
+                "kind": ev.kind,
+                "key": ev.key,
+                "source": ev.source,
+            })
+        enriched_timeline.append(base)
+
+    enriched_still_open = []
+    for entry in ai_result.get("still_open", []):
+        ref = entry.get("ref", "")
+        idx = int(ref[1:]) - 1 if ref.startswith("w") and ref[1:].isdigit() else None
+        base = {"ref": ref, "line": entry.get("line", "")}
+        if idx is not None and 0 <= idx < len(watching_events):
+            ev = watching_events[idx]
+            since = ev.since if not ev.scheduled_date else None
+            base.update({
+                "date": ev.date,
+                "location": ev.location,
+                "kind": ev.kind,
+                "key": ev.key,
+                "source": ev.source,
+                "since": since,
+                "scheduled_date": ev.scheduled_date,
+            })
+        enriched_still_open.append(base)
+
+    result["timeline"] = enriched_timeline
+    result["still_open"] = enriched_still_open
+    return result

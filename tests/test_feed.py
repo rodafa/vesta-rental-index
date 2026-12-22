@@ -27,6 +27,7 @@ from comms.feed import (
     _strip_corp_suffix,
     _redact_vendor_from_title,
     is_portfolio_quiet,
+    enrich_structured_note,
 )
 
 
@@ -180,13 +181,12 @@ def test_open_before_month_watching_only():
 
 
 def test_open_in_month_feed_and_watching():
-    """Open WO reported inside month → both dated line and watching pointer."""
+    """Ruling 12.22: open WO reported inside month → Feed only, no watching."""
     fact = _mason_open_fact(open_since="2026-11-05")
     ev = from_mason_fact(fact, "open")
     feed, watching = build_feed([ev], PERIOD_START, PERIOD_END)
     assert len(feed) == 1
-    assert len(watching) == 1
-    assert feed[0].key == watching[0].key
+    assert len(watching) == 0
 
 
 def test_standing_lease_watching_only():
@@ -216,13 +216,13 @@ def test_standing_process_watching_only():
 
 
 def test_process_created_in_month_feed():
-    """Open process created inside month → dated line + watching."""
+    """Ruling 12.22: open process created inside month → Feed only."""
     fact = _process_fact(created_at="2026-11-10T12:00:00-05:00")
     ev = from_process_fact(fact)
     feed, watching = build_feed([ev], PERIOD_START, PERIOD_END)
     assert len(feed) == 1
     assert feed[0].date == "2026-11-10"
-    assert len(watching) == 1
+    assert len(watching) == 0
 
 
 def test_process_closed_in_month_feed():
@@ -259,11 +259,11 @@ def test_feed_dedup_by_key():
 
 
 def test_watching_no_duplicates_from_feed():
-    """An open event creates both feed + watching — only one watching entry."""
+    """Ruling 12.22: open event in period → Feed only, no watching entry."""
     ev = FeedEvent("2026-11-10", "A St", "", "open", "stuff", "open", "mason", "mason:1")
     feed, watching = build_feed([ev, ev], PERIOD_START, PERIOD_END)
     assert len(feed) == 1
-    assert len(watching) == 1
+    assert len(watching) == 0
 
 
 # =====================================================================
@@ -343,13 +343,12 @@ def test_eviction_watching_line_carries_since_date():
 
 
 def test_feed_key_shared_between_feed_and_watching_pointer():
-    """An open event inside the month: feed and watching share the same key."""
+    """Ruling 12.22: open event inside month → Feed only, no watching pointer."""
     fact = _mason_open_fact(open_since="2026-11-05")
     ev = from_mason_fact(fact, "open")
     feed, watching = build_feed([ev], PERIOD_START, PERIOD_END)
     assert len(feed) == 1
-    assert len(watching) == 1
-    assert feed[0].key == watching[0].key
+    assert len(watching) == 0
 
 
 def test_sc_work_done_most_recent_event_wins():
@@ -407,7 +406,7 @@ def test_open_wos_same_description_different_units_both_kept():
     assert ev_a.key != ev_b.key
     feed, watching = build_feed([ev_a, ev_b], PERIOD_START, PERIOD_END)
     assert len(feed) == 2
-    assert len(watching) == 2
+    assert len(watching) == 0
 
 
 def test_mason_key_never_bare_description():
@@ -424,7 +423,7 @@ def test_mason_key_never_bare_description():
 
 
 def test_deferred_in_month_has_feed_line_and_short_pointer():
-    """Deferred WO inside the month → feed line with reason + short watching pointer."""
+    """Ruling 12.22: deferred WO inside month → Feed only, no watching pointer."""
     fact = _mason_deferred_fact(cancelled_date="2026-11-10")
     ev = from_mason_fact(fact, "deferred")
     assert ev.state == "deferred"
@@ -434,12 +433,7 @@ def test_deferred_in_month_has_feed_line_and_short_pointer():
     assert feed[0].date == "2026-11-10"
     assert "Owner declined" in feed[0].fact_text
 
-    assert len(watching) == 1
-    assert watching[0].key == feed[0].key
-    # Watching pointer omits reason when Feed line already carries it
-    assert "(deferred:" not in watching[0].fact_text
-    assert "Owner declined" not in watching[0].fact_text
-    assert watching[0].since == "2026-11-10"
+    assert len(watching) == 0
 
 
 def test_deferred_outside_month_watching_only_with_reason_and_since():
@@ -491,10 +485,10 @@ def test_completed_without_recommendation_returns_none():
 
 
 def test_open_pointer_carries_short_description():
-    """Watching pointer for open item inside month carries shortened text from text_index."""
+    """Watching pointer for open item BEFORE period carries text from text_index."""
     fact = _mason_open_fact(
         work_order_number="12345",
-        open_since="2026-11-05",
+        open_since="2026-10-05",
     )
     text_index = {
         "12345": {
@@ -506,11 +500,10 @@ def test_open_pointer_carries_short_description():
     }
     ev = from_mason_fact(fact, "open", text_index=text_index)
     feed, watching = build_feed([ev], PERIOD_START, PERIOD_END)
+    assert len(feed) == 0
     assert len(watching) == 1
     pointer = watching[0]
-    assert pointer.fact_text == "Replace kitchen faucet and disposal unit"
-    assert pointer.fact_text != ev.fact_text  # not the full text with status etc.
-    assert len(pointer.fact_text) <= 60
+    assert "Replace kitchen faucet and disposal unit" in pointer.fact_text
 
 
 # =====================================================================
@@ -1622,8 +1615,8 @@ def test_recommendation_event_still_reads_work_performed_note():
     assert "recommend replacing the water heater" in rec.fact_text
 
 
-def test_deferred_inside_period_watching_pointer_omits_reason():
-    """Deferred inside period: Feed line exists, Watching pointer has no reason."""
+def test_deferred_inside_period_feed_only_no_watching():
+    """Ruling 12.22: deferred inside period → Feed only, no watching pointer."""
     fact = _mason_deferred_fact(
         cancel_reason="Owner declined the repair after reviewing the estimate",
         cancelled_date="2026-11-10",
@@ -1631,13 +1624,9 @@ def test_deferred_inside_period_watching_pointer_omits_reason():
     ev = from_mason_fact(fact, "deferred")
     feed, watching = build_feed([ev], PERIOD_START, PERIOD_END)
     assert len(feed) == 1
-    assert len(watching) == 1
     # Feed line carries the full (capped) reason
     assert "Owner declined" in feed[0].fact_text
-    # Watching pointer has NO reason — just the short title
-    assert "(deferred:" not in watching[0].fact_text
-    assert "Owner declined" not in watching[0].fact_text
-    assert watching[0].since == "2026-11-10"
+    assert len(watching) == 0
 
 
 def test_deferred_outside_period_watching_pointer_keeps_reason():
@@ -2103,3 +2092,149 @@ def test_quiet_mason_unavailable_breaks():
     kw = _quiet_defaults()
     kw["mason_available"] = False
     assert is_portfolio_quiet(**kw) is False
+
+
+# =====================================================================
+# 18. Ruling 12.22 — Feed-only exclusion + exclusion gate
+# =====================================================================
+
+def test_ruling_1222_open_in_period_feed_only():
+    """Ruling 12.22: open WO reported in period → Feed only, not Watching."""
+    ev = FeedEvent(
+        "2026-11-05", "456 Oak Ave", "B", "open", "stuff | status: open",
+        "open", "mason", "mason:7",
+    )
+    feed, watching = build_feed([ev], PERIOD_START, PERIOD_END)
+    assert len(feed) == 1
+    assert len(watching) == 0
+
+
+def test_ruling_1222_deferred_in_period_feed_only():
+    """Ruling 12.22: deferred inside period → Feed only, not Watching."""
+    ev = FeedEvent(
+        "2026-11-10", "100 Elm St", "", "deferred",
+        "Replace outlet — Owner declined", "deferred", "mason", "mason:50",
+    )
+    feed, watching = build_feed([ev], PERIOD_START, PERIOD_END)
+    assert len(feed) == 1
+    assert len(watching) == 0
+
+
+def test_ruling_1222_open_before_period_watching_only():
+    """Open WO reported before period → Watching only (unchanged)."""
+    ev = FeedEvent(
+        "2026-10-15", "456 Oak Ave", "B", "open", "stuff", "open",
+        "mason", "mason:7",
+    )
+    feed, watching = build_feed([ev], PERIOD_START, PERIOD_END)
+    assert len(feed) == 0
+    assert len(watching) == 1
+
+
+def test_ruling_1222_done_and_open_same_key_feed_wins():
+    """Same key as done (in period) + open (before period): Feed only."""
+    done = FeedEvent(
+        "2026-11-15", "A St", "", "completed", "fixed", "done",
+        "mason", "mason:42",
+    )
+    opn = FeedEvent(
+        "2026-10-01", "A St", "", "open", "reported", "open",
+        "mason", "mason:42",
+    )
+    feed, watching = build_feed([done, opn], PERIOD_START, PERIOD_END)
+    assert len(feed) == 1
+    assert len(watching) == 0  # exclusion gate removes it
+
+
+def test_ruling_1222_standing_still_watching_only():
+    """Standing items still go to Watching only (unchanged)."""
+    ev = FeedEvent(
+        None, "789 Pine Rd", "", "notice", "notice pending", "standing",
+        "lease", "lease:x",
+    )
+    feed, watching = build_feed([ev], PERIOD_START, PERIOD_END)
+    assert len(feed) == 0
+    assert len(watching) == 1
+
+
+def test_deferred_outside_period_watching_rendered_with_reason():
+    """render_watching_block includes the deferred reason for outside-period items."""
+    fact = _mason_deferred_fact(cancelled_date="2026-10-05")
+    ev = from_mason_fact(fact, "deferred")
+    feed, watching = build_feed([ev], PERIOD_START, PERIOD_END)
+    assert len(watching) == 1
+    block = render_watching_block(watching)
+    assert "deferred: Owner declined" in block
+
+
+# =====================================================================
+# 19. enrich_structured_note
+# =====================================================================
+
+def test_enrich_structured_note_timeline():
+    ai_result = {
+        "intro": "A quiet month.",
+        "timeline": [{"ref": "e1", "line": "Faucet was repaired."}],
+        "still_open": [],
+    }
+    feed_events = [FeedEvent(
+        "2026-11-15", "123 Main St", "A", "completed", "fix faucet",
+        "done", "mason", "mason:42", unit_id=10,
+    )]
+    result = enrich_structured_note(ai_result, feed_events, [])
+    assert result["intro"] == "A quiet month."
+    entry = result["timeline"][0]
+    assert entry["ref"] == "e1"
+    assert entry["line"] == "Faucet was repaired."
+    assert entry["date"] == "2026-11-15"
+    assert entry["location"] == "123 Main St - A"
+    assert entry["kind"] == "completed"
+    assert entry["key"] == "mason:42"
+    assert entry["source"] == "mason"
+    assert result["still_open"] == []
+
+
+def test_enrich_structured_note_still_open_since():
+    ai_result = {
+        "intro": "",
+        "timeline": [],
+        "still_open": [{"ref": "w1", "line": "Eviction in progress."}],
+    }
+    watching_events = [FeedEvent(
+        None, "456 Oak Ave", "", "late_rent", "eviction",
+        "open", "leadsimple", "process:9001",
+        since="2026-09-15",
+    )]
+    result = enrich_structured_note(ai_result, [], watching_events)
+    entry = result["still_open"][0]
+    assert entry["ref"] == "w1"
+    assert entry["line"] == "Eviction in progress."
+    assert entry["since"] == "2026-09-15"
+    assert entry["scheduled_date"] is None
+    assert entry["kind"] == "late_rent"
+    assert entry["key"] == "process:9001"
+    assert entry["source"] == "leadsimple"
+
+
+def test_enrich_structured_note_scheduled_nulls_since():
+    ai_result = {
+        "intro": "",
+        "timeline": [],
+        "still_open": [{"ref": "w1", "line": "Scheduled repair."}],
+    }
+    watching_events = [FeedEvent(
+        "2026-10-01", "100 Elm St", "", "open", "repair",
+        "open", "mason", "mason:88",
+        since="2026-10-01", scheduled_date="2026-12-05",
+    )]
+    result = enrich_structured_note(ai_result, [], watching_events)
+    entry = result["still_open"][0]
+    assert entry["since"] is None
+    assert entry["scheduled_date"] == "2026-12-05"
+
+
+def test_enrich_structured_note_empty():
+    """Quiet portfolio: empty timeline and still_open pass through."""
+    ai_result = {"intro": "All quiet.", "timeline": [], "still_open": []}
+    result = enrich_structured_note(ai_result, [], [])
+    assert result == {"intro": "All quiet.", "timeline": [], "still_open": []}
