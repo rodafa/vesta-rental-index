@@ -28,6 +28,7 @@ from comms.feed import (
     _redact_vendor_from_title,
     is_portfolio_quiet,
     enrich_structured_note,
+    _scheduled_date_has_passed,
 )
 
 
@@ -2238,3 +2239,170 @@ def test_enrich_structured_note_empty():
     ai_result = {"intro": "All quiet.", "timeline": [], "still_open": []}
     result = enrich_structured_note(ai_result, [], [])
     assert result == {"intro": "All quiet.", "timeline": [], "still_open": []}
+
+
+# ── Past scheduled date annotation ──────────────────────────────────
+
+
+def test_render_feed_past_scheduled_date_annotated():
+    """Feed block appends '(date has passed)' when scheduled_date < as_of_date."""
+    ev = FeedEvent(
+        date="2026-12-01",
+        address="200 Elm St",
+        unit_number="B",
+        kind="open",
+        fact_text="Plumbing repair | status: scheduled | scheduled 2026-12-05",
+        state="open",
+        source="mason",
+        key="mason:200",
+        scheduled_date="2026-12-05",
+    )
+    block = render_feed_block([ev], as_of_date="2026-12-10")
+    assert "(date has passed)" in block
+
+
+def test_render_feed_future_scheduled_date_no_annotation():
+    """Feed block does NOT annotate when scheduled_date >= as_of_date."""
+    ev = FeedEvent(
+        date="2026-12-01",
+        address="200 Elm St",
+        unit_number="B",
+        kind="open",
+        fact_text="Plumbing repair | status: scheduled | scheduled 2026-12-15",
+        state="open",
+        source="mason",
+        key="mason:200",
+        scheduled_date="2026-12-15",
+    )
+    block = render_feed_block([ev], as_of_date="2026-12-10")
+    assert "(date has passed)" not in block
+
+
+def test_render_feed_no_scheduled_date_no_annotation():
+    """Feed block: no annotation when scheduled_date is None."""
+    ev = FeedEvent(
+        date="2026-12-01",
+        address="200 Elm St",
+        unit_number="B",
+        kind="done",
+        fact_text="Completed plumbing",
+        state="done",
+        source="mason",
+        key="mason:201",
+    )
+    block = render_feed_block([ev], as_of_date="2026-12-10")
+    assert "(date has passed)" not in block
+
+
+def test_render_feed_no_as_of_date_backward_compat():
+    """Feed block: no annotation when as_of_date is omitted."""
+    ev = FeedEvent(
+        date="2026-12-01",
+        address="200 Elm St",
+        unit_number="B",
+        kind="open",
+        fact_text="Plumbing repair | status: scheduled | scheduled 2026-12-05",
+        state="open",
+        source="mason",
+        key="mason:200",
+        scheduled_date="2026-12-05",
+    )
+    block = render_feed_block([ev])
+    assert "(date has passed)" not in block
+
+
+def test_render_watching_past_scheduled_date_annotated():
+    """Watching block appends '(date has passed)' when scheduled_date < as_of_date."""
+    ev = FeedEvent(
+        date=None,
+        address="100 Main St",
+        unit_number="A",
+        kind="open",
+        fact_text="Broken window | status: scheduled | scheduled 2026-12-01",
+        state="open",
+        source="mason",
+        key="mason:100",
+        since="2026-10-12",
+        scheduled_date="2026-12-01",
+    )
+    block = render_watching_block([ev], as_of_date="2026-12-05")
+    assert "(date has passed)" in block
+    # since should be suppressed when scheduled_date is set
+    assert "| since " not in block
+
+
+def test_render_watching_future_scheduled_date_no_annotation():
+    """Watching block does NOT annotate when scheduled_date >= as_of_date."""
+    ev = FeedEvent(
+        date=None,
+        address="100 Main St",
+        unit_number="A",
+        kind="open",
+        fact_text="Broken window | status: scheduled | scheduled 2026-12-15",
+        state="open",
+        source="mason",
+        key="mason:100",
+        since="2026-10-12",
+        scheduled_date="2026-12-15",
+    )
+    block = render_watching_block([ev], as_of_date="2026-12-10")
+    assert "(date has passed)" not in block
+
+
+def test_render_watching_no_as_of_date_backward_compat():
+    """Watching block: no annotation when as_of_date is omitted."""
+    ev = FeedEvent(
+        date=None,
+        address="100 Main St",
+        unit_number="A",
+        kind="open",
+        fact_text="Broken window | status: scheduled | scheduled 2026-12-01",
+        state="open",
+        source="mason",
+        key="mason:100",
+        since="2026-10-12",
+        scheduled_date="2026-12-01",
+    )
+    block = render_watching_block([ev])
+    assert "(date has passed)" not in block
+
+
+def test_render_feed_same_day_not_flagged():
+    """Feed block: same-day scheduled_date == as_of_date is NOT past."""
+    ev = FeedEvent(
+        date="2026-12-01",
+        address="200 Elm St",
+        unit_number="B",
+        kind="open",
+        fact_text="Plumbing | status: scheduled | scheduled 2026-12-10",
+        state="open",
+        source="mason",
+        key="mason:200",
+        scheduled_date="2026-12-10",
+    )
+    block = render_feed_block([ev], as_of_date="2026-12-10")
+    assert "(date has passed)" not in block
+
+
+def test_scheduled_date_has_passed_helper():
+    """Direct unit test for the comparison helper."""
+    ev_past = FeedEvent(
+        date="2026-12-01", address="A", unit_number="", kind="open",
+        fact_text="x", state="open", source="mason", key="k",
+        scheduled_date="2026-12-05",
+    )
+    ev_future = FeedEvent(
+        date="2026-12-01", address="A", unit_number="", kind="open",
+        fact_text="x", state="open", source="mason", key="k",
+        scheduled_date="2026-12-15",
+    )
+    ev_none = FeedEvent(
+        date="2026-12-01", address="A", unit_number="", kind="done",
+        fact_text="x", state="done", source="mason", key="k",
+    )
+    assert _scheduled_date_has_passed(ev_past, "2026-12-10") is True
+    assert _scheduled_date_has_passed(ev_future, "2026-12-10") is False
+    assert _scheduled_date_has_passed(ev_none, "2026-12-10") is False
+    assert _scheduled_date_has_passed(ev_past, None) is False
+    # Same day: not past
+    assert _scheduled_date_has_passed(ev_past, "2026-12-05") is False

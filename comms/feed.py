@@ -941,26 +941,45 @@ def build_feed(events, period_start, period_end):
 # Renderers
 # ---------------------------------------------------------------------------
 
-def render_feed_block(feed_events):
+def _scheduled_date_has_passed(ev, as_of_date):
+    """True when ev.scheduled_date is strictly before as_of_date.
+
+    Both are compared as ISO-8601 date strings (YYYY-MM-DD).
+    """
+    if not ev.scheduled_date or not as_of_date:
+        return False
+    return ev.scheduled_date < as_of_date
+
+
+def render_feed_block(feed_events, as_of_date=None):
     """Render the dated feed block with [eN] labels.
 
     Returns a string starting with "=== Feed ===" with one labelled line
     per event.  Labels are stable: e1, e2, ... in list order.
+
+    When *as_of_date* (ISO string) is given and an event's scheduled_date
+    is earlier, " (date has passed)" is appended.
     """
     lines = ["=== Feed ==="]
     for i, ev in enumerate(feed_events, 1):
         ref = f"e{i}"
         loc = ev.location
         clean = " ".join(ev.fact_text.split())
-        lines.append(f"- [{ref}] {ev.date} | {loc} | {ev.kind} | {clean}")
+        suffix = ""
+        if _scheduled_date_has_passed(ev, as_of_date):
+            suffix = " (date has passed)"
+        lines.append(f"- [{ref}] {ev.date} | {loc} | {ev.kind} | {clean}{suffix}")
     return "\n".join(lines)
 
 
-def render_watching_block(watching_events):
+def render_watching_block(watching_events, as_of_date=None):
     """Render the watching block with [wN] labels.
 
     Returns a string starting with "=== Watching ===" or "" when empty.
     Labels are stable: w1, w2, ... in list order.
+
+    When *as_of_date* (ISO string) is given and an event's scheduled_date
+    is earlier, " (date has passed)" is appended.
     """
     if not watching_events:
         return ""
@@ -974,6 +993,8 @@ def render_watching_block(watching_events):
             parts.append(f" | {clean}")
         if ev.since and not ev.scheduled_date:
             parts.append(f" | since {ev.since}")
+        if _scheduled_date_has_passed(ev, as_of_date):
+            parts.append(" (date has passed)")
         lines.append("".join(parts))
     return "\n".join(lines)
 

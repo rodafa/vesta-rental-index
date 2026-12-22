@@ -1111,6 +1111,156 @@ class TestValidateLabelled:
         assert reason == "label_duplicate_refs"
 
 
+class TestComputeWordLimit:
+    """_compute_word_limit: 150 + 50 × distinct active units, floor 200."""
+
+    def _ev(self, address="100 Main St", unit_number="", **kw):
+        from comms.feed import FeedEvent
+        return FeedEvent(
+            date="2026-05-10", address=address, unit_number=unit_number,
+            kind="maintenance", fact_text="text", state="done",
+            source="mason", key=f"k:{address}:{unit_number}", **kw,
+        )
+
+    def test_single_unit(self):
+        from comms.services import _compute_word_limit
+        evs = [self._ev("100 Main St", "A")]
+        assert _compute_word_limit(evs, []) == 200  # max(200, 150+50)
+
+    def test_three_units(self):
+        from comms.services import _compute_word_limit
+        evs = [
+            self._ev("100 Main St", "A"),
+            self._ev("100 Main St", "B"),
+            self._ev("200 Elm St", ""),
+        ]
+        assert _compute_word_limit(evs, []) == 300  # 150 + 50*3
+
+    def test_property_level_counts_once(self):
+        from comms.services import _compute_word_limit
+        evs = [
+            self._ev("100 Main St", ""),
+            self._ev("100 Main St", ""),
+        ]
+        assert _compute_word_limit(evs, []) == 200  # 1 unit → max(200,200)
+
+    def test_floor_zero_events(self):
+        from comms.services import _compute_word_limit
+        assert _compute_word_limit([], []) == 200
+
+    def test_validate_word_count_uses_dynamic_limit(self):
+        from comms.services import _validate_word_count
+        evs = [
+            self._ev("100 Main St", "A"),
+            self._ev("200 Elm St", ""),
+        ]
+        # 2 units → limit = 250
+        words_260 = " ".join(["word"] * 260)
+        ai = {"intro": words_260, "timeline": [], "still_open": []}
+        assert _validate_word_count(ai, evs, []) == 260
+
+    def test_validate_word_count_under_limit(self):
+        from comms.services import _validate_word_count
+        evs = [self._ev("100 Main St", "A")]
+        # 1 unit → limit = 200
+        words_150 = " ".join(["word"] * 150)
+        ai = {"intro": words_150, "timeline": [], "still_open": []}
+        assert _validate_word_count(ai, evs, []) is None
+
+    def test_prompt_hard_limit_shows_computed_number(self):
+        from comms.services import _build_single_portfolio_prompt
+        from datetime import date
+        evs = [
+            self._ev("100 Main St", "A"),
+            self._ev("100 Main St", "B"),
+            self._ev("200 Elm St", ""),
+            self._ev("300 Oak Ave", ""),
+        ]
+        section = {
+            "portfolio_name": "Test Portfolio",
+            "display_name": "Test Portfolio",
+            "unit_count": 4,
+            "units": [
+                {"address": "100 Main St", "unit_number": "A"},
+                {"address": "100 Main St", "unit_number": "B"},
+                {"address": "200 Elm St", "unit_number": ""},
+                {"address": "300 Oak Ave", "unit_number": ""},
+            ],
+            "feed_events": evs,
+            "watching_events": [],
+            "mason_maintenance": {"completed": [], "open": [], "deferred": [], "cost_facts": {}},
+            "has_unattributed_costs": False,
+            "text_index": {},
+            "pipeline": {"processes_by_category": {}},
+            "lease_facts": {"dated_events": [], "standing_situations": []},
+        }
+        prompt = _build_single_portfolio_prompt(section, date(2026, 11, 1), date(2026, 12, 1))
+        # 4 units → 150 + 50*4 = 350
+        assert "HARD LIMIT: 350 words" in prompt
+
+
+class TestFlagRedundantDates:
+    """_flag_redundant_dates / _line_contains_own_date."""
+
+    def test_flagged_december_3rd(self):
+        from comms.services import _flag_redundant_dates
+        enriched = {
+            "timeline": [{"ref": "e1", "date": "2026-12-03", "line": "Repair completed on December 3rd."}],
+            "still_open": [],
+        }
+        assert _flag_redundant_dates(enriched) == ["e1"]
+
+    def test_flagged_dec_3(self):
+        from comms.services import _flag_redundant_dates
+        enriched = {
+            "timeline": [{"ref": "e1", "date": "2026-12-03", "line": "Repair done Dec 3."}],
+            "still_open": [],
+        }
+        assert _flag_redundant_dates(enriched) == ["e1"]
+
+    def test_flagged_iso(self):
+        from comms.services import _flag_redundant_dates
+        enriched = {
+            "timeline": [{"ref": "e1", "date": "2026-12-03", "line": "Completed 2026-12-03."}],
+            "still_open": [],
+        }
+        assert _flag_redundant_dates(enriched) == ["e1"]
+
+    def test_other_date_not_flagged(self):
+        from comms.services import _flag_redundant_dates
+        enriched = {
+            "timeline": [{"ref": "e1", "date": "2026-12-03", "line": "Scheduled for December 15."}],
+            "still_open": [],
+        }
+        assert _flag_redundant_dates(enriched) == []
+
+    def test_no_date_no_flag(self):
+        from comms.services import _flag_redundant_dates
+        enriched = {
+            "timeline": [{"ref": "e1", "date": None, "line": "Something happened."}],
+            "still_open": [],
+        }
+        assert _flag_redundant_dates(enriched) == []
+
+    def test_redundant_date_in_still_open(self):
+        from comms.services import _flag_redundant_dates
+        enriched = {
+            "timeline": [],
+            "still_open": [{"ref": "w1", "date": "2026-11-15", "line": "Open since November 15."}],
+        }
+        assert _flag_redundant_dates(enriched) == ["w1"]
+
+    def test_numeric_slash_format_flagged(self):
+        from comms.services import _line_contains_own_date
+        assert _line_contains_own_date("Done on 12/3.", "2026-12-03") is True
+        assert _line_contains_own_date("Done on 12/03.", "2026-12-03") is True
+
+    def test_different_month_not_flagged(self):
+        from comms.services import _line_contains_own_date
+        # Event is Dec 3, line says Nov 3 — not the same date
+        assert _line_contains_own_date("Reported November 3.", "2026-12-03") is False
+
+
 class TestBackfillContext:
     """_build_single_portfolio_context back-fills from labelled AI response."""
 

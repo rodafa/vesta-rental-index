@@ -994,6 +994,10 @@ def _build_single_portfolio_prompt(section, period_start, as_of_date):
         section["portfolio_name"], section.get("units", [])
     )
 
+    feed_events = section.get("feed_events", [])
+    watching_events = section.get("watching_events", [])
+    word_limit = _compute_word_limit(feed_events, watching_events)
+
     parts = [
         f"Render a monthly operational summary for the portfolio "
         f'"{identifier}" ({structure}, {unit_count} unit{"s" if unit_count != 1 else ""}).',
@@ -1030,7 +1034,7 @@ def _build_single_portfolio_prompt(section, period_start, as_of_date):
         "activity.",
         "- When a Watching item has a scheduled date, state only the "
         "scheduled date. Do not also state the since date.",
-        "- HARD LIMIT: 330 words total for the entire note (intro + "
+        f"- HARD LIMIT: {word_limit} words total for the entire note (intro + "
         "all timeline lines + all still_open lines combined). "
         "Be concise.",
         "",
@@ -1078,18 +1082,16 @@ def _build_single_portfolio_prompt(section, period_start, as_of_date):
         )
 
     # ── Feed and Watching blocks ─────────────────────────────────────
-    feed_events = section.get("feed_events", [])
-    watching_events = section.get("watching_events", [])
+    as_of_str = as_of_date.isoformat()
     if feed_events:
         parts.append("")
-        parts.append(render_feed_block(feed_events))
+        parts.append(render_feed_block(feed_events, as_of_date=as_of_str))
     if watching_events:
-        watching_text = render_watching_block(watching_events)
+        watching_text = render_watching_block(watching_events, as_of_date=as_of_str)
         if watching_text:
             parts.append("")
             parts.append(watching_text)
 
-    as_of_str = as_of_date.isoformat()
     parts.append("")
     parts.append(
         "FORMAT:\n\n"
@@ -1103,8 +1105,8 @@ def _build_single_portfolio_prompt(section, period_start, as_of_date):
         "2. For EVERY event labelled [eN] in the Feed, a timeline entry — "
         "one entry per label, same order as the Feed, no omissions, no "
         "merging. Each entry is a single sentence restating the fact in "
-        "owner-facing prose. Do NOT write a date — the date is supplied by "
-        "the system. "
+        "owner-facing prose. Never restate the event's own date in the "
+        "line; the system shows it. "
         "If Cost Facts gives a cost for a maintenance item, append it. "
         "NEVER write \"no additional cost\", \"no cost\", or any phrase that "
         "implies a cost existed when there is none. "
@@ -1206,14 +1208,103 @@ def _collect_ai_text(ai_result):
     return " ".join(filter(None, parts))
 
 
-def _validate_word_count(ai_result, limit=330):
+def _compute_word_limit(feed_events, watching_events):
+    """150 + 50 × distinct active units, floor 200.
+
+    A unit is identified by (address, unit_number).  Property-level events
+    (empty unit_number) count as one unit per unique address.
+    """
+    locations = set()
+    for ev in list(feed_events) + list(watching_events):
+        locations.add((ev.address, ev.unit_number))
+    return max(200, 150 + 50 * len(locations))
+
+
+def _validate_word_count(ai_result, feed_events=(), watching_events=()):
     """Count words across all AI output fields.
 
-    Returns the word count if it exceeds *limit*, else None.
+    Uses _compute_word_limit to derive the limit from the number of distinct
+    active units.  Returns the word count if it exceeds the limit, else None.
     """
+    limit = _compute_word_limit(feed_events, watching_events)
     all_text = _collect_ai_text(ai_result)
     count = len(all_text.split())
     return count if count > limit else None
+
+
+_MONTH_NAMES = {
+    1: ("January", "Jan"), 2: ("February", "Feb"), 3: ("March", "Mar"),
+    4: ("April", "Apr"), 5: ("May", "May"), 6: ("June", "Jun"),
+    7: ("July", "Jul"), 8: ("August", "Aug"), 9: ("September", "Sep"),
+    10: ("October", "Oct"), 11: ("November", "Nov"), 12: ("December", "Dec"),
+}
+
+_ORDINAL_SUFFIXES = ("st", "nd", "rd", "th")
+
+
+def _line_contains_own_date(line, date_str):
+    """Return True if *line* restates the date in *date_str* (YYYY-MM-DD).
+
+    Checks common English formats: "December 3", "Dec 3rd", "12/03",
+    "12/3/2026", and the ISO string itself.  Case-insensitive.
+    """
+    try:
+        d = _date.fromisoformat(date_str)
+    except (ValueError, TypeError):
+        return False
+
+    lower = line.lower()
+    full_name, abbrev = _MONTH_NAMES[d.month]
+    day = str(d.day)
+    day_zp = f"{d.day:02d}"
+    month_zp = f"{d.month:02d}"
+
+    # ISO: "2026-12-03"
+    if date_str in line:
+        return True
+
+    # "December 3" / "December 3rd" / "December 03" (case-insensitive)
+    for name in (full_name.lower(), abbrev.lower()):
+        for d_str in (day, day_zp):
+            # bare: "december 3"
+            if f"{name} {d_str}" in lower:
+                return True
+            # with ordinal: "december 3rd"
+            for suffix in _ORDINAL_SUFFIXES:
+                if f"{name} {d_str}{suffix}" in lower:
+                    return True
+
+    # Numeric: "12/3", "12/03", "12/3/2026", "12/03/2026"
+    for d_str in (day, day_zp):
+        for sep in ("/", "-"):
+            slug = f"{d.month}{sep}{d_str}"
+            if slug in line:
+                return True
+            slug_zp = f"{month_zp}{sep}{d_str}"
+            if slug_zp in line:
+                return True
+
+    return False
+
+
+def _flag_redundant_dates(enriched_result):
+    """Flag timeline/still_open lines that restate their own event date.
+
+    Returns a list of ref strings (e.g. ["e2", "w1"]), empty if clean.
+    This is a soft flag — never causes rejection.
+    """
+    hits = []
+    for entry in (
+        enriched_result.get("timeline", [])
+        + enriched_result.get("still_open", [])
+    ):
+        ev_date = entry.get("date")
+        if not ev_date:
+            continue
+        line = entry.get("line", "")
+        if _line_contains_own_date(line, ev_date):
+            hits.append(entry.get("ref", "?"))
+    return hits
 
 
 def _validate_labelled_response(ai_result, feed_events, watching_events):
@@ -3029,7 +3120,11 @@ def generate_portfolio_notes(
                 )
 
             # Word-count validation
-            over_length = _validate_word_count(ai_result)
+            over_length = _validate_word_count(
+                ai_result,
+                section.get("feed_events", []),
+                section.get("watching_events", []),
+            )
             if over_length:
                 validation_flags["over_length"] = over_length
 
@@ -3075,6 +3170,17 @@ def generate_portfolio_notes(
                 generated += 1
                 continue
 
+            enriched = enrich_structured_note(
+                ai_result,
+                section.get("feed_events", []),
+                section.get("watching_events", []),
+            )
+
+            # Redundant own-date flag (soft)
+            redundant_refs = _flag_redundant_dates(enriched)
+            if redundant_refs:
+                validation_flags["redundant_date"] = redundant_refs
+
             PortfolioMonthlyNote.objects.update_or_create(
                 portfolio=portfolio,
                 period_type=period_type,
@@ -3085,11 +3191,7 @@ def generate_portfolio_notes(
                     "notes_html": notes_html,
                     "generated_note": generated_note,
                     "approved_generated_note": "",
-                    "structured_note": enrich_structured_note(
-                        ai_result,
-                        section.get("feed_events", []),
-                        section.get("watching_events", []),
-                    ),
+                    "structured_note": enriched,
                     "status": "draft",
                     "validation_flags": validation_flags,
                 },
