@@ -502,13 +502,24 @@ class TestGeneratePortfolioNotes:
             generated_note="Gamma approved.", status="approved",
         )
 
+        feed_ev = _quiet_feed_event()
         mock_build.return_value = {
             "portfolio_name": p1.name,
+            "display_name": p1.name,
             "financials": {"total_income": 5000, "period_start": PERIOD_START, "period_end": PERIOD_END},
             "maintenance": {"_has_data": False},
+            "mason_maintenance": {"completed": [], "open": [], "deferred": []},
+            "has_unattributed_costs": False,
+            "text_index": {},
             "pipeline": {"_has_data": False, "processes_by_category": {}},
+            "feed_events": [feed_ev],
+            "watching_events": [],
+            "mason_available": True,
+            "unit_count": 1,
+            "units": [{"address": "100 Main St", "unit_number": ""}],
+            "quiet_rollup": {"remaining": 1, "suppress": False, "unresolved_events": []},
         }
-        mock_ai.return_value = ({"intro": "New Alpha.", "process_summaries": {}}, None)
+        mock_ai.return_value = ({"intro": "New Alpha.", "timeline": [{"ref": "e1", "line": "Event."}], "still_open": []}, None)
 
         # Generate ONLY for p1
         with patch("comms.services.logger") as mock_logger:
@@ -541,13 +552,24 @@ class TestGeneratePortfolioNotes:
         self, mock_fetch_proc, mock_fetch_tasks, mock_build, mock_ai, portfolios,
     ):
         """Processes and tasks are fetched ONCE regardless of portfolio count."""
+        feed_ev = _quiet_feed_event()
         mock_build.return_value = {
             "portfolio_name": "Test",
+            "display_name": "Test",
             "financials": {"total_income": 5000, "period_start": PERIOD_START, "period_end": PERIOD_END},
             "maintenance": {"_has_data": False, "open_count": 0, "closed_count": 0, "canceled_count": 0},
+            "mason_maintenance": {"completed": [], "open": [], "deferred": []},
+            "has_unattributed_costs": False,
+            "text_index": {},
             "pipeline": {"_has_data": False, "processes_by_category": {}},
+            "feed_events": [feed_ev],
+            "watching_events": [],
+            "mason_available": True,
+            "unit_count": 1,
+            "units": [{"address": "100 Main St", "unit_number": ""}],
+            "quiet_rollup": {"remaining": 1, "suppress": False, "unresolved_events": []},
         }
-        mock_ai.return_value = ({"intro": "Test intro.", "process_summaries": {}}, None)
+        mock_ai.return_value = ({"intro": "Test intro.", "timeline": [{"ref": "e1", "line": "Event."}], "still_open": []}, None)
 
         # Generate for all 3 portfolios
         generate_portfolio_notes(
@@ -623,7 +645,7 @@ class TestOutputGate:
         p = portfolios[0]
 
         truncated = self._mock_response('{"intro": "partial...', stop_reason="max_tokens")
-        good = self._mock_response('{"intro": "All good.", "process_summaries": {}}')
+        good = self._mock_response('{"intro": "All good.", "timeline": [], "still_open": []}')
 
         with patch("anthropic.Anthropic") as MockClient:
             MockClient.return_value.messages.create.side_effect = [truncated, good]
@@ -726,6 +748,46 @@ class TestOutputGate:
         assert rejected_note.status == "draft"
 
 
+class TestLabelGateIntegration:
+    """Label-mismatch gate: retry once then hard-reject."""
+
+    @patch("comms.services.build_portfolio_section")
+    @patch("integrations.leadsimple.client.fetch_tasks", return_value=[])
+    @patch("integrations.leadsimple.client.fetch_processes", return_value=[])
+    def test_label_mismatch_rejects_after_two_calls(
+        self, mock_fp, mock_ft, mock_build, portfolios,
+    ):
+        """Feed has e1 but AI omits it both times → empty note, rejected flag, 2 calls."""
+        from comms.feed import FeedEvent
+
+        p = portfolios[0]
+
+        feed_ev = FeedEvent(
+            date="2026-05-15", address="100 Main St", unit_number="",
+            kind="renewal", fact_text="[p1] Renewal upcoming",
+            state="done", source="leadsimple", key="process:p1",
+        )
+        section = _quiet_section(p.name, p.name)
+        section["feed_events"] = [feed_ev]
+        section["pipeline"] = {"_has_data": True, "processes_by_category": {}, "_degraded": False}
+        mock_build.return_value = section
+
+        # AI omits e1 both times (empty timeline)
+        bad_result = {"intro": "All good.", "timeline": [], "still_open": []}
+
+        with patch("comms.services._call_anthropic") as mock_ai:
+            mock_ai.return_value = (bad_result, None)
+            generate_portfolio_notes(
+                Portfolio.objects.filter(pk=p.pk), PERIOD_START, PERIOD_END,
+            )
+
+            assert mock_ai.call_count == 2
+
+        note = PortfolioMonthlyNote.objects.get(portfolio=p, period_start=PERIOD_START)
+        assert note.generated_note == ""
+        assert note.validation_flags["rejected"].startswith("label_")
+
+
 # ---------------------------------------------------------------------------
 # API endpoint tests
 # ---------------------------------------------------------------------------
@@ -790,105 +852,85 @@ class TestUnitRoster:
 
 
 class TestPromptStructuredFacts:
-    def _section_with_pipeline(self, processes_by_category):
+    """Tests that structured process facts appear in the prompt via feed events."""
+
+    AS_OF = date(2026, 6, 1)
+
+    def _section_with_feed(self, feed_events, watching_events=None):
         return {
             "portfolio_name": "Test Portfolio",
             "financials": {},
             "maintenance": {"_has_data": False, "summary_line": ""},
-            "pipeline": {
-                "_has_data": True,
-                "processes_by_category": processes_by_category,
-            },
+            "pipeline": {"_has_data": True, "processes_by_category": {}},
             "unit_count": 1,
             "units": [{"address": "100 Main St", "unit_number": "", "property_id": 1, "is_multi_unit": False}],
+            "feed_events": feed_events,
+            "watching_events": watching_events or [],
         }
+
+    def _make_process_feed_event(self, **overrides):
+        from comms.feed import FeedEvent
+        defaults = {
+            "date": "2026-05-15",
+            "address": "100 Main St",
+            "unit_number": "",
+            "kind": "renewal",
+            "fact_text": "[p1] Lease renewal is upcoming | actively worked | A renewal offer was sent",
+            "state": "done",
+            "source": "leadsimple",
+            "key": "process:p1",
+        }
+        defaults.update(overrides)
+        return FeedEvent(**defaults)
 
     def test_no_task_count_in_prompt(self):
         from comms.services import _build_single_portfolio_prompt
         import re
 
-        section = self._section_with_pipeline({
-            "renewal": [{
-                "process_id": "p1", "name": "Renewal 1",
-                "stage_name": "Upcoming", "stage_status": "working",
-                "address": "100 Main St", "unit_number": "",
-                "status_line": "Lease renewal is upcoming",
-                "activity_band": "actively worked",
-                "surfaced_fragments": ["A renewal offer was sent"],
-            }],
-        })
-        prompt = _build_single_portfolio_prompt(section, PERIOD_START)
-        # No numeric task count like "3 tasks" or "5 completed"
+        ev = self._make_process_feed_event()
+        section = self._section_with_feed([ev])
+        prompt = _build_single_portfolio_prompt(section, PERIOD_START, self.AS_OF)
         assert not re.search(r'\d+\s+task', prompt, re.IGNORECASE)
         assert not re.search(r'\d+\s+completed', prompt, re.IGNORECASE)
 
     def test_activity_band_in_prompt(self):
         from comms.services import _build_single_portfolio_prompt
 
-        section = self._section_with_pipeline({
-            "renewal": [{
-                "process_id": "p1", "name": "Renewal 1",
-                "stage_name": "Upcoming", "stage_status": "working",
-                "address": "100 Main St", "unit_number": "",
-                "status_line": "Lease renewal is upcoming",
-                "activity_band": "actively worked",
-                "surfaced_fragments": [],
-            }],
-        })
-        prompt = _build_single_portfolio_prompt(section, PERIOD_START)
+        ev = self._make_process_feed_event(
+            fact_text="[p1] Lease renewal is upcoming | actively worked",
+        )
+        section = self._section_with_feed([ev])
+        prompt = _build_single_portfolio_prompt(section, PERIOD_START, self.AS_OF)
         assert "actively worked" in prompt
 
     def test_status_line_from_stage_map(self):
         from comms.services import _build_single_portfolio_prompt
 
-        section = self._section_with_pipeline({
-            "renewal": [{
-                "process_id": "p1", "name": "Renewal 1",
-                "stage_name": "Upcoming", "stage_status": "working",
-                "address": "100 Main St", "unit_number": "",
-                "status_line": "Lease renewal is upcoming",
-                "activity_band": "",
-                "surfaced_fragments": [],
-            }],
-        })
-        prompt = _build_single_portfolio_prompt(section, PERIOD_START)
+        ev = self._make_process_feed_event(
+            fact_text="[p1] Lease renewal is upcoming",
+        )
+        section = self._section_with_feed([ev])
+        prompt = _build_single_portfolio_prompt(section, PERIOD_START, self.AS_OF)
         assert "Lease renewal is upcoming" in prompt
 
     def test_surfaced_fragments_in_prompt(self):
         from comms.services import _build_single_portfolio_prompt
 
-        section = self._section_with_pipeline({
-            "renewal": [{
-                "process_id": "p1", "name": "Renewal 1",
-                "stage_name": "Upcoming", "stage_status": "working",
-                "address": "100 Main St", "unit_number": "",
-                "status_line": "Lease renewal is upcoming",
-                "activity_band": "lightly worked",
-                "surfaced_fragments": ["A renewal offer was sent"],
-            }],
-        })
-        prompt = _build_single_portfolio_prompt(section, PERIOD_START)
+        ev = self._make_process_feed_event(
+            fact_text="[p1] Lease renewal is upcoming | lightly worked | A renewal offer was sent",
+        )
+        section = self._section_with_feed([ev])
+        prompt = _build_single_portfolio_prompt(section, PERIOD_START, self.AS_OF)
         assert "A renewal offer was sent" in prompt
 
-    def test_process_without_framing_excluded_from_facts(self):
-        """Processes without status_line should have been filtered upstream."""
+    def test_process_event_gets_e_label_in_prompt(self):
+        """Feed events get [eN] labels in the prompt."""
         from comms.services import _build_single_portfolio_prompt
 
-        # If a process somehow got through without status_line, it should
-        # still render (but with empty status). The gate is in the selector.
-        section = self._section_with_pipeline({
-            "renewal": [{
-                "process_id": "p1", "name": "Renewal 1",
-                "stage_name": "Unknown Stage", "stage_status": "working",
-                "address": "100 Main St", "unit_number": "",
-                "status_line": "",
-                "activity_band": "",
-                "surfaced_fragments": [],
-            }],
-        })
-        prompt = _build_single_portfolio_prompt(section, PERIOD_START)
-        # The prompt still renders but with minimal facts
-        assert "[p1]" in prompt
+        ev = self._make_process_feed_event()
+        section = self._section_with_feed([ev])
+        prompt = _build_single_portfolio_prompt(section, PERIOD_START, self.AS_OF)
+        assert "[e1]" in prompt
 
 
 class TestFinancialsAbsentFromPrompt:
@@ -907,7 +949,7 @@ class TestFinancialsAbsentFromPrompt:
                 "renewal": [{"process_id": "p1", "name": "Test", "stage_name": "Upcoming", "stage_status": "working", "address": "100 Main St"}],
             }},
         }
-        prompt = _build_single_portfolio_prompt(section, PERIOD_START)
+        prompt = _build_single_portfolio_prompt(section, PERIOD_START, date(2026, 6, 1))
         # No dollar signs, no financial labels
         assert "$" not in prompt
         assert "Income:" not in prompt
@@ -934,6 +976,419 @@ class TestFinancialsAbsentFromPrompt:
         assert "$" not in prompt
         assert "Income:" not in prompt
         assert "Expenses:" not in prompt
+
+
+class TestFeedBlockLabels:
+    """render_feed_block / render_watching_block label assignment."""
+
+    def _ev(self, **kw):
+        from comms.feed import FeedEvent
+        defaults = {
+            "date": "2026-05-10",
+            "address": "100 Main St",
+            "unit_number": "",
+            "kind": "renewal",
+            "fact_text": "Lease renewal upcoming",
+            "state": "done",
+            "source": "leadsimple",
+            "key": "process:p1",
+        }
+        defaults.update(kw)
+        return FeedEvent(**defaults)
+
+    def test_feed_events_get_e_labels(self):
+        from comms.feed import render_feed_block
+
+        evs = [
+            self._ev(key="process:p1", fact_text="First event"),
+            self._ev(key="mason:42", date="2026-05-12", kind="maintenance",
+                     fact_text="Sink repaired", source="mason"),
+        ]
+        block = render_feed_block(evs)
+        assert "[e1]" in block
+        assert "[e2]" in block
+        assert "First event" in block
+        assert "Sink repaired" in block
+
+    def test_watching_events_get_w_labels(self):
+        from comms.feed import render_watching_block, FeedEvent
+
+        evs = [
+            FeedEvent(date=None, address="100 Main St", unit_number="",
+                      kind="renewal", fact_text="Lease renewal pending",
+                      state="open", source="leadsimple", key="process:p2",
+                      since="2026-04-01"),
+            FeedEvent(date=None, address="200 Oak Ave", unit_number="B",
+                      kind="maintenance", fact_text="Roof inspection due",
+                      state="open", source="mason", key="mason:99",
+                      since="2026-03-15"),
+        ]
+        block = render_watching_block(evs)
+        assert "[w1]" in block
+        assert "[w2]" in block
+
+    def test_empty_feed_no_labels(self):
+        from comms.feed import render_feed_block
+
+        block = render_feed_block([])
+        assert block == "=== Feed ==="
+        assert "[e" not in block
+
+
+class TestValidateLabelled:
+    """_validate_labelled_response gate checks."""
+
+    def _ev(self, key="process:p1"):
+        from comms.feed import FeedEvent
+        return FeedEvent(
+            date="2026-05-10", address="100 Main St", unit_number="",
+            kind="renewal", fact_text="text", state="done",
+            source="leadsimple", key=key,
+        )
+
+    def _wev(self, key="process:p2"):
+        from comms.feed import FeedEvent
+        return FeedEvent(
+            date=None, address="100 Main St", unit_number="",
+            kind="renewal", fact_text="text", state="open",
+            source="leadsimple", key=key, since="2026-04-01",
+        )
+
+    def test_valid_response_passes(self):
+        from comms.services import _validate_labelled_response
+
+        ai = {
+            "intro": "All good.",
+            "timeline": [{"ref": "e1", "line": "Renewal upcoming."}],
+            "still_open": [{"ref": "w1", "line": "Watching renewal."}],
+        }
+        ok, reason = _validate_labelled_response(ai, [self._ev()], [self._wev()])
+        assert ok
+        assert reason is None
+
+    def test_missing_ref_rejects(self):
+        from comms.services import _validate_labelled_response
+
+        ai = {
+            "intro": "All good.",
+            "timeline": [],  # e1 is missing
+            "still_open": [],
+        }
+        ok, reason = _validate_labelled_response(ai, [self._ev()], [])
+        assert not ok
+        assert reason == "label_missing_refs"
+
+    def test_unknown_ref_rejects(self):
+        from comms.services import _validate_labelled_response
+
+        ai = {
+            "intro": "All good.",
+            "timeline": [
+                {"ref": "e1", "line": "OK."},
+                {"ref": "e99", "line": "Ghost."},
+            ],
+            "still_open": [],
+        }
+        ok, reason = _validate_labelled_response(ai, [self._ev()], [])
+        assert not ok
+        assert reason == "label_unknown_refs"
+
+    def test_duplicate_ref_rejects(self):
+        from comms.services import _validate_labelled_response
+
+        ai = {
+            "intro": "All good.",
+            "timeline": [
+                {"ref": "e1", "line": "First."},
+                {"ref": "e1", "line": "Duplicate."},
+            ],
+            "still_open": [],
+        }
+        ok, reason = _validate_labelled_response(
+            ai, [self._ev(), self._ev(key="mason:42")], [],
+        )
+        assert not ok
+        assert reason == "label_duplicate_refs"
+
+
+class TestBackfillContext:
+    """_build_single_portfolio_context back-fills from labelled AI response."""
+
+    def _ev(self, key, source, date="2026-05-10", kind="maintenance", fact_text="text"):
+        from comms.feed import FeedEvent
+        return FeedEvent(
+            date=date, address="100 Main St", unit_number="",
+            kind=kind, fact_text=fact_text, state="done",
+            source=source, key=key,
+        )
+
+    def _wev(self, key, source, kind="maintenance", fact_text="text"):
+        from comms.feed import FeedEvent
+        return FeedEvent(
+            date=None, address="100 Main St", unit_number="",
+            kind=kind, fact_text=fact_text, state="open",
+            source=source, key=key, since="2026-04-01",
+        )
+
+    def _section(self, feed_events, watching_events, processes_by_category=None):
+        return {
+            "portfolio_name": "Test Portfolio",
+            "financials": {},
+            "maintenance": {"_has_data": False},
+            "pipeline": {
+                "_has_data": True,
+                "processes_by_category": processes_by_category or {},
+            },
+            "unit_count": 1,
+            "units": [],
+            "feed_events": feed_events,
+            "watching_events": watching_events,
+        }
+
+    def test_process_timeline_sets_ai_summary(self):
+        from comms.services import _build_single_portfolio_context
+
+        feed = [self._ev("process:p1", "leadsimple", kind="renewal")]
+        procs = {"renewal": [{"process_id": "p1", "name": "Renewal", "address": "100 Main St", "unit_number": "", "stage_name": "Upcoming"}]}
+        section = self._section(feed, [], procs)
+        ai = {
+            "intro": "Intro.",
+            "timeline": [{"ref": "e1", "line": "Renewal is upcoming."}],
+            "still_open": [],
+        }
+        ctx = _build_single_portfolio_context(section, ai, "May 2026")
+        ps = ctx["portfolio_sections"][0]
+        assert ps["categories"][0]["processes"][0]["ai_summary"] == "Renewal is upcoming."
+
+    def test_mason_timeline_builds_maintenance_summary(self):
+        from comms.services import _build_single_portfolio_context
+
+        feed = [self._ev("mason:42", "mason", fact_text="Sink leak repaired")]
+        section = self._section(feed, [])
+        ai = {
+            "intro": "Intro.",
+            "timeline": [{"ref": "e1", "line": "Kitchen sink leak was repaired."}],
+            "still_open": [],
+        }
+        ctx = _build_single_portfolio_context(section, ai, "May 2026")
+        ps = ctx["portfolio_sections"][0]
+        assert "Kitchen sink leak was repaired." in ps["maintenance_summary"]
+        assert "May 10" in ps["maintenance_summary"]
+
+    def test_lease_timeline_in_other_updates(self):
+        from comms.services import _build_single_portfolio_context
+
+        feed = [self._ev("lease:100 Main St::move_out_date", "lease", kind="move_out_date",
+                         fact_text="move out date")]
+        section = self._section(feed, [])
+        ai = {
+            "intro": "Intro.",
+            "timeline": [{"ref": "e1", "line": "Tenant's move-out date was recorded."}],
+            "still_open": [],
+        }
+        ctx = _build_single_portfolio_context(section, ai, "May 2026")
+        ps = ctx["portfolio_sections"][0]
+        assert "Tenant's move-out date was recorded." in ps["other_updates"]
+
+    def test_still_open_builds_watching(self):
+        from comms.services import _build_single_portfolio_context
+
+        wevs = [self._wev("mason:99", "mason", fact_text="Roof inspection due")]
+        section = self._section([], wevs)
+        ai = {
+            "intro": "Intro.",
+            "timeline": [],
+            "still_open": [{"ref": "w1", "line": "Roof inspection is pending."}],
+        }
+        ctx = _build_single_portfolio_context(section, ai, "May 2026")
+        ps = ctx["portfolio_sections"][0]
+        assert "Roof inspection is pending." in ps["watching"]
+
+    def test_unmatched_process_goes_to_other_updates(self):
+        """Process timeline entry with no matching card goes to other_updates."""
+        from comms.services import _build_single_portfolio_context
+
+        feed = [self._ev("process:orphan1", "leadsimple", kind="late_rent")]
+        section = self._section(feed, [], processes_by_category={})
+        ai = {
+            "intro": "Intro.",
+            "timeline": [{"ref": "e1", "line": "Late rent notice was sent."}],
+            "still_open": [],
+        }
+        ctx = _build_single_portfolio_context(section, ai, "May 2026")
+        ps = ctx["portfolio_sections"][0]
+        assert "Late rent notice was sent." in ps["other_updates"]
+        assert "May 10" in ps["other_updates"]
+
+    def test_every_line_exactly_once(self):
+        """Every timeline/still_open line appears exactly once across all slots."""
+        from comms.services import (
+            _build_single_portfolio_context,
+            _build_single_portfolio_generated_note,
+        )
+
+        # 5 feed events: process (with card), mason, lease, leasing, process (no card)
+        feed = [
+            self._ev("process:p1", "leadsimple", date="2026-05-01", kind="renewal",
+                      fact_text="[p1] Renewal upcoming"),
+            self._ev("mason:42", "mason", date="2026-05-05",
+                      fact_text="Sink repaired"),
+            self._ev("lease:100 Main St::new_lease", "lease", date="2026-05-10",
+                      kind="new_lease", fact_text="new lease"),
+            self._ev("leasing:7:price_change:2026-05-12", "leasing", date="2026-05-12",
+                      kind="price_change", fact_text="rent adjusted from $1,795 to $1,850"),
+            self._ev("process:orphan1", "leadsimple", date="2026-05-18",
+                      kind="late_rent", fact_text="[orphan1] Late rent notice"),
+        ]
+        # 2 watching events: process (no card) + mason
+        watch = [
+            self._wev("process:orphan2", "leadsimple", kind="move_out",
+                       fact_text="[orphan2] Move out pending"),
+            self._wev("mason:99", "mason", fact_text="Roof inspection due"),
+        ]
+        procs = {"renewal": [{"process_id": "p1", "name": "Renewal 1",
+                               "address": "100 Main St", "unit_number": "",
+                               "stage_name": "Upcoming"}]}
+        section = self._section(feed, watch, procs)
+
+        ai = {
+            "intro": "May was a busy month.",
+            "timeline": [
+                {"ref": "e1", "line": "Renewal is upcoming."},
+                {"ref": "e2", "line": "Kitchen sink was repaired."},
+                {"ref": "e3", "line": "A new lease was signed."},
+                {"ref": "e4", "line": "Rent was adjusted from $1,795 to $1,850."},
+                {"ref": "e5", "line": "Late rent notice was sent."},
+            ],
+            "still_open": [
+                {"ref": "w1", "line": "Move-out is pending."},
+                {"ref": "w2", "line": "Roof inspection is pending."},
+            ],
+        }
+
+        # --- Check renderer context slots ---
+        ctx = _build_single_portfolio_context(section, ai, "May 2026")
+        ps = ctx["portfolio_sections"][0]
+
+        # e1 → process card ai_summary
+        assert ps["categories"][0]["processes"][0]["ai_summary"] == "Renewal is upcoming."
+        # e2 → maintenance_summary
+        assert "Kitchen sink was repaired." in ps["maintenance_summary"]
+        # e3, e4 → other_updates (lease, leasing)
+        assert "A new lease was signed." in ps["other_updates"]
+        assert "Rent was adjusted from $1,795 to $1,850." in ps["other_updates"]
+        # e5 → other_updates (unmatched process)
+        assert "Late rent notice was sent." in ps["other_updates"]
+        # w1, w2 → watching
+        assert "Move-out is pending." in ps["watching"]
+        assert "Roof inspection is pending." in ps["watching"]
+
+        # Exactly-once: each line appears in exactly one slot
+        all_lines = [
+            "Renewal is upcoming.",
+            "Kitchen sink was repaired.",
+            "A new lease was signed.",
+            "Rent was adjusted from $1,795 to $1,850.",
+            "Late rent notice was sent.",
+            "Move-out is pending.",
+            "Roof inspection is pending.",
+        ]
+        all_text_slots = [
+            ps["categories"][0]["processes"][0].get("ai_summary", ""),
+            ps["maintenance_summary"],
+            ps["other_updates"],
+            ps["watching"],
+        ]
+        combined = "\n".join(all_text_slots)
+        for line in all_lines:
+            assert combined.count(line) == 1, f"'{line}' should appear exactly once, found {combined.count(line)}"
+
+        # --- Check generated_note ---
+        note = _build_single_portfolio_generated_note(ai, section)
+
+        for line in all_lines:
+            assert note.count(line) == 1, f"'{line}' should appear exactly once in generated_note"
+
+
+class TestBackfillGeneratedNote:
+    """_build_single_portfolio_generated_note assembles from labelled response."""
+
+    def _ev(self, key, source, date="2026-05-15"):
+        from comms.feed import FeedEvent
+        return FeedEvent(
+            date=date, address="100 Main St", unit_number="",
+            kind="maintenance", fact_text="text", state="done",
+            source=source, key=key,
+        )
+
+    def _wev(self, key, source):
+        from comms.feed import FeedEvent
+        return FeedEvent(
+            date=None, address="100 Main St", unit_number="",
+            kind="maintenance", fact_text="text", state="open",
+            source=source, key=key, since="2026-04-01",
+        )
+
+    def test_timeline_assembles_with_dates(self):
+        from comms.services import _build_single_portfolio_generated_note
+
+        section = {
+            "feed_events": [self._ev("mason:42", "mason")],
+            "watching_events": [],
+        }
+        ai = {
+            "intro": "May was routine.",
+            "timeline": [{"ref": "e1", "line": "Sink repaired."}],
+            "still_open": [],
+        }
+        note = _build_single_portfolio_generated_note(ai, section)
+        assert "May was routine." in note
+        assert "- May 15: Sink repaired." in note
+
+    def test_still_open_becomes_watching(self):
+        from comms.services import _build_single_portfolio_generated_note
+
+        section = {
+            "feed_events": [],
+            "watching_events": [self._wev("mason:99", "mason")],
+        }
+        ai = {
+            "intro": "",
+            "timeline": [],
+            "still_open": [{"ref": "w1", "line": "Roof inspection pending."}],
+        }
+        note = _build_single_portfolio_generated_note(ai, section)
+        assert "What We're Watching:" in note
+        assert "- Roof inspection pending." in note
+
+
+class TestAsOfDate:
+    """as_of_date parameter in _build_single_portfolio_prompt."""
+
+    def test_as_of_date_in_prompt(self):
+        from comms.services import _build_single_portfolio_prompt
+
+        section = {
+            "portfolio_name": "Test Portfolio",
+            "financials": {},
+            "maintenance": {"_has_data": False},
+            "pipeline": {"_has_data": False, "processes_by_category": {}},
+            "unit_count": 1,
+            "units": [{"address": "100 Main St", "unit_number": "", "property_id": 1, "is_multi_unit": False}],
+            "feed_events": [],
+            "watching_events": [],
+        }
+        as_of = date(2026, 6, 15)
+        prompt = _build_single_portfolio_prompt(section, PERIOD_START, as_of)
+        assert "Today's date: 2026-06-15" in prompt
+
+    def test_as_of_date_is_parameter(self):
+        """as_of_date is a function parameter, not generated internally."""
+        from comms.services import _build_single_portfolio_prompt
+        import inspect
+
+        sig = inspect.signature(_build_single_portfolio_prompt)
+        assert "as_of_date" in sig.parameters
 
 
 class TestRendererStructure:
@@ -1696,6 +2151,27 @@ def _quiet_section(portfolio_name, display_name, *, unit_count=1, units=None,
     }
 
 
+def _quiet_feed_event():
+    """A minimal FeedEvent for parametrize use in route-to-model tests."""
+    from comms.feed import FeedEvent
+    return FeedEvent(
+        date="2026-05-15", address="123 Main St", unit_number="",
+        kind="maintenance", fact_text="Something happened",
+        state="done", source="mason", key="mason:1",
+    )
+
+
+def _quiet_watching_event():
+    """A minimal watching FeedEvent for parametrize use in route-to-model tests."""
+    from comms.feed import FeedEvent
+    return FeedEvent(
+        date=None, address="123 Main St", unit_number="",
+        kind="maintenance", fact_text="Something pending",
+        state="open", source="mason", key="mason:2",
+        since="2026-04-01",
+    )
+
+
 class TestQuietTemplate:
     """Quiet-template path: skip Anthropic, render fixed sentence."""
 
@@ -1788,13 +2264,25 @@ class TestQuietTemplate:
         assert "at 500 Park Ln" in note.generated_note
         assert "across your properties" not in note.generated_note
 
-    @pytest.mark.parametrize("condition_name,override", [
-        ("feed_events", {"feed_events": [MagicMock()]}),
-        ("watching_events", {"watching_events": [MagicMock()]}),
-        ("unresolved_events", {"quiet_rollup": {"remaining": 0, "suppress": True, "unresolved_events": [{"address": "X"}]}}),
-        ("eviction", {"pipeline": {"processes_by_category": {"late_rent": [{"stage_name": "Eviction", "process_id": "p1"}]}, "_has_data": True, "_degraded": False}}),
-        ("open_wo", {"mason_maintenance": {"completed": [], "open": [{"description": "leak"}], "deferred": []}}),
-        ("mason_unavailable", {"mason_available": False}),
+    @pytest.mark.parametrize("condition_name,override,ai_response", [
+        ("feed_events", {
+            "feed_events": [_quiet_feed_event()],
+        }, {"intro": "AI note.", "timeline": [{"ref": "e1", "line": "Event."}], "still_open": []}),
+        ("watching_events", {
+            "watching_events": [_quiet_watching_event()],
+        }, {"intro": "AI note.", "timeline": [], "still_open": [{"ref": "w1", "line": "Watching."}]}),
+        ("unresolved_events", {
+            "quiet_rollup": {"remaining": 0, "suppress": True, "unresolved_events": [{"address": "X"}]},
+        }, {"intro": "AI note.", "timeline": [], "still_open": []}),
+        ("eviction", {
+            "pipeline": {"processes_by_category": {"late_rent": [{"stage_name": "Eviction", "process_id": "p1"}]}, "_has_data": True, "_degraded": False},
+        }, {"intro": "AI note.", "timeline": [], "still_open": []}),
+        ("open_wo", {
+            "mason_maintenance": {"completed": [], "open": [{"description": "leak"}], "deferred": []},
+        }, {"intro": "AI note.", "timeline": [], "still_open": []}),
+        ("mason_unavailable", {
+            "mason_available": False,
+        }, {"intro": "AI note.", "timeline": [], "still_open": []}),
     ])
     @patch("comms.services._call_anthropic")
     @patch("comms.services.build_portfolio_section")
@@ -1802,13 +2290,13 @@ class TestQuietTemplate:
     @patch("integrations.leadsimple.client.fetch_processes", return_value=[])
     def test_single_failing_condition_routes_to_model(
         self, mock_fetch_proc, mock_fetch_tasks, mock_build, mock_ai,
-        portfolios, condition_name, override,
+        portfolios, condition_name, override, ai_response,
     ):
         p = portfolios[0]
         section = _quiet_section(p.name, "123 Main St")
         section.update(override)
         mock_build.return_value = section
-        mock_ai.return_value = ({"intro": "AI note.", "process_summaries": {}}, None)
+        mock_ai.return_value = (ai_response, None)
 
         generate_portfolio_notes(
             Portfolio.objects.filter(pk=p.pk), PERIOD_START, PERIOD_END,
@@ -1828,7 +2316,7 @@ class TestQuietTemplate:
         """Nonzero orphaned_blocking_count routes to the model, not template."""
         p = portfolios[0]
         mock_build.return_value = _quiet_section(p.name, "123 Main St")
-        mock_ai.return_value = ({"intro": "AI note.", "process_summaries": {}}, None)
+        mock_ai.return_value = ({"intro": "AI note.", "timeline": [], "still_open": []}, None)
 
         generate_portfolio_notes(
             Portfolio.objects.filter(pk=p.pk), PERIOD_START, PERIOD_END,
@@ -1874,7 +2362,7 @@ def test_mason_unavailable_passes_none_sweep(
         portfolios[0].name, "123 Main St",
     )
     mock_build.return_value["mason_available"] = False
-    mock_ai.return_value = ({"intro": "AI note.", "process_summaries": {}}, None)
+    mock_ai.return_value = ({"intro": "AI note.", "timeline": [], "still_open": []}, None)
 
     generate_portfolio_notes(
         Portfolio.objects.filter(pk=portfolios[0].pk),

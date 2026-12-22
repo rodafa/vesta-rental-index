@@ -30,6 +30,19 @@ from .registry import PRODUCTS
 
 logger = logging.getLogger(__name__)
 
+
+def _format_event_date(iso_str):
+    """'2026-05-15' → 'May 15', '2026-12-03' → 'Dec 3'. Returns '' for falsy input."""
+    if not iso_str:
+        return ""
+    try:
+        from datetime import datetime
+        dt = datetime.strptime(iso_str, "%Y-%m-%d")
+        return f"{dt.strftime('%b')} {dt.day}"
+    except (ValueError, TypeError):
+        return iso_str
+
+
 # Default voice guide texts — used to seed VoiceGuide rows on first run.
 
 DEFAULT_VOICE_GUIDES = {
@@ -958,7 +971,7 @@ def _owner_greeting_name(owner):
 from comms.feed import render_feed_block, render_watching_block, maintenance_fact_text, _humanize_category, build_maintenance_text_index  # noqa: E402
 
 
-def _build_single_portfolio_prompt(section, period_start):
+def _build_single_portfolio_prompt(section, period_start, as_of_date):
     """
     Build an OWNER-AGNOSTIC AI prompt for a single portfolio's monthly note.
 
@@ -966,6 +979,8 @@ def _build_single_portfolio_prompt(section, period_start):
     cross-portfolio references, no "your other properties." Output is a
     self-contained fragment headed by the portfolio name, so concatenating
     several reads cleanly.
+
+    as_of_date: date — the generation date, used for tense rules.
 
     Passes structured facts per process: status_line, activity_band,
     surfaced_fragments, address, unit_number.
@@ -1016,7 +1031,7 @@ def _build_single_portfolio_prompt(section, period_start):
         "- When a Watching item has a scheduled date, state only the "
         "scheduled date. Do not also state the since date.",
         "- HARD LIMIT: 330 words total for the entire note (intro + "
-        "maintenance_summary + watching + all process_summaries combined). "
+        "all timeline lines + all still_open lines combined). "
         "Be concise.",
         "",
     ]
@@ -1074,59 +1089,48 @@ def _build_single_portfolio_prompt(section, period_start):
             parts.append("")
             parts.append(watching_text)
 
+    as_of_str = as_of_date.isoformat()
     parts.append("")
     parts.append(
         "FORMAT:\n\n"
+        f"Today's date: {as_of_str}. Use past tense for anything that "
+        "happened or was scheduled before this date. Use present/future "
+        "tense only for items scheduled after this date.\n\n"
         "Write:\n"
         "1. A brief intro — lead with the most significant actual item, not a "
         "generic energy assessment. 2-3 sentences max, fewer if the month was "
         "quiet.\n"
-        "2. A \"maintenance_summary\" — bullet list grouped by property "
-        "address. Each bullet is ONE SENTENCE, MAX 20 WORDS. "
-        "Every bullet NAMES the item using the title from its Feed line "
-        "(e.g. \"Kitchen sink leak repaired\"). "
-        "If Cost Facts gives a cost for that item, append it "
-        "(e.g. \"Kitchen sink leak repaired — <cost exactly as stated in Cost Facts>\"). "
-        "If there is no cost, the bullet is just the named item and outcome. "
+        "2. For EVERY event labelled [eN] in the Feed, a timeline entry — "
+        "one entry per label, same order as the Feed, no omissions, no "
+        "merging. Each entry is a single sentence restating the fact in "
+        "owner-facing prose. Do NOT write a date — the date is supplied by "
+        "the system. "
+        "If Cost Facts gives a cost for a maintenance item, append it. "
         "NEVER write \"no additional cost\", \"no cost\", or any phrase that "
-        "implies a cost existed. If there is no cost, say nothing about cost. "
+        "implies a cost existed when there is none. "
         "NEVER state how many items were completed, open, or in progress. "
-        "NEVER write \"one item\", \"two work orders\", or any numeric count. "
-        "If an item has no title worth naming, leave it out entirely. "
-        "If no maintenance item can be named for a property, omit that property "
-        "from maintenance_summary. If none can be named at all, omit the "
-        "maintenance_summary key entirely. NEVER assert that no maintenance items "
-        "were completed, opened, or occurred. "
         "No vendor findings, no history of prior visits, no QA detail. "
-        "If unattributed maintenance costs are flagged, end with a bullet: "
-        '"Additional maintenance expenses are detailed in your owner '
-        'statement."\n'
-        '3. A "watching" section — bullet list grouped by property address. '
-        "Each bullet is ONE SENTENCE, MAX 20 WORDS, format: "
-        '"<unit>: <issue in plain words> — <next step>." '
+        "If unattributed maintenance costs are flagged, add a final timeline "
+        "entry: \"Additional maintenance expenses are detailed in your owner "
+        "statement.\"\n"
+        "3. For EVERY item labelled [wN] in Watching, a still_open entry — "
+        "one entry per label, same order as Watching, no omissions, no "
+        "merging. Each entry is ONE SENTENCE, MAX 20 WORDS. "
         "No explanation of vendor findings, no disputing a vendor's "
-        "conclusion, no history of prior visits. Omit this "
-        "key entirely if there are no watch items.\n"
-        "An item in maintenance_summary must NOT be repeated in watching. "
-        "An item in process_summaries must NOT be repeated in watching, and vice versa.\n"
+        "conclusion, no history of prior visits.\n"
+        "An item in timeline must NOT be repeated in still_open.\n"
         "NEVER add parenthetical labels like \"(listing)\", \"(collections)\", "
         "\"(leasing)\", \"(vacancy)\", or \"(fireplace)\". If the Feed does not "
         "supply a label, do not invent one.\n"
-        "4. For each process identified by its [ID], a summary as short as the "
-        "fact allows — a single clause if that's all it needs; never padded. "
-        "Render the status_line faithfully. Weave surfaced_fragments "
-        "naturally. Use activity_band as color but NEVER expose raw counts.\n"
-        "Do NOT include the ID in the summary text.\n"
-        "5. Lease events: a dated lease event (notice, move-out, new lease, "
-        "renewal) goes in the intro or as its own sentence, past tense, with "
-        "its date. A standing situation (notice with future move-out) goes in "
-        '"watching", one sentence, naming the unit and the expected move-out '
-        "date. State rent_amount verbatim when present — never compute or "
-        "total. A notice with a future move-out date appears in "
-        '"watching" every month until that date passes.\n\n'
+        "For process events (tagged with [ID] in fact_text): render the "
+        "status_line faithfully. Weave surfaced_fragments naturally. Use "
+        "activity_band as color but NEVER expose raw counts. Do NOT include "
+        "the process ID in the summary text.\n"
+        "State rent_amount verbatim when present — never compute or total.\n\n"
         "Return valid JSON only:\n"
-        '{"intro": "...", "maintenance_summary": "...", "watching": "...", '
-        '"process_summaries": {"<id>": "..."}}'
+        '{"intro": "...", '
+        '"timeline": [{"ref": "e1", "line": "..."}, ...], '
+        '"still_open": [{"ref": "w1", "line": "..."}, ...]}'
     )
 
     return "\n".join(parts)
@@ -1176,15 +1180,28 @@ def _validate_dollar_amounts(ai_result, cost_facts, leasing_amounts=None):
     if leasing_amounts:
         allowed.update(leasing_amounts)
 
-    all_text = " ".join(filter(None, [
-        ai_result.get("intro", ""),
-        ai_result.get("maintenance_summary", ""),
-        ai_result.get("watching", ""),
-        *ai_result.get("process_summaries", {}).values(),
-    ]))
+    all_text = _collect_ai_text(ai_result)
 
     found = _DOLLAR_RE.findall(all_text)
     return [d for d in found if d not in allowed]
+
+
+def _collect_ai_text(ai_result):
+    """Collect all free-text from AI result (new labelled shape or legacy)."""
+    parts = [ai_result.get("intro", "")]
+    # New labelled shape
+    for entry in ai_result.get("timeline", []):
+        if isinstance(entry, dict):
+            parts.append(entry.get("line", ""))
+    for entry in ai_result.get("still_open", []):
+        if isinstance(entry, dict):
+            parts.append(entry.get("line", ""))
+    # Legacy keys (still used by maintenance notes, internal-language check)
+    parts.append(ai_result.get("maintenance_summary", ""))
+    parts.append(ai_result.get("watching", ""))
+    for v in ai_result.get("process_summaries", {}).values():
+        parts.append(v)
+    return " ".join(filter(None, parts))
 
 
 def _validate_word_count(ai_result, limit=330):
@@ -1192,14 +1209,71 @@ def _validate_word_count(ai_result, limit=330):
 
     Returns the word count if it exceeds *limit*, else None.
     """
-    all_text = " ".join(filter(None, [
-        ai_result.get("intro", ""),
-        ai_result.get("maintenance_summary", ""),
-        ai_result.get("watching", ""),
-        *ai_result.get("process_summaries", {}).values(),
-    ]))
+    all_text = _collect_ai_text(ai_result)
     count = len(all_text.split())
     return count if count > limit else None
+
+
+def _validate_labelled_response(ai_result, feed_events, watching_events):
+    """Validate that the AI response has exactly the right refs.
+
+    Returns (True, None) on success, (False, reason_string) on failure.
+    Checks:
+    - timeline is a list of dicts with "ref" and "line" keys.
+    - still_open is a list of dicts with "ref" and "line" keys.
+    - Every expected ref is present (missing_refs).
+    - No unexpected refs (unknown_refs).
+    - No duplicate refs (duplicate_refs).
+    """
+    expected_feed = {f"e{i}" for i in range(1, len(feed_events) + 1)}
+    expected_watch = {f"w{i}" for i in range(1, len(watching_events) + 1)}
+
+    timeline = ai_result.get("timeline")
+    if not isinstance(timeline, list):
+        if expected_feed:
+            return (False, "label_missing_refs")
+        timeline = []
+    still_open = ai_result.get("still_open")
+    if not isinstance(still_open, list):
+        if expected_watch:
+            return (False, "label_missing_refs")
+        still_open = []
+
+    # Validate timeline refs
+    feed_refs = []
+    for entry in timeline:
+        if not isinstance(entry, dict) or "ref" not in entry or "line" not in entry:
+            return (False, "label_missing_refs")
+        feed_refs.append(entry["ref"])
+
+    feed_ref_set = set(feed_refs)
+    if len(feed_refs) != len(feed_ref_set):
+        return (False, "label_duplicate_refs")
+    missing_feed = expected_feed - feed_ref_set
+    if missing_feed:
+        return (False, "label_missing_refs")
+    unknown_feed = feed_ref_set - expected_feed
+    if unknown_feed:
+        return (False, "label_unknown_refs")
+
+    # Validate still_open refs
+    watch_refs = []
+    for entry in still_open:
+        if not isinstance(entry, dict) or "ref" not in entry or "line" not in entry:
+            return (False, "label_missing_refs")
+        watch_refs.append(entry["ref"])
+
+    watch_ref_set = set(watch_refs)
+    if len(watch_refs) != len(watch_ref_set):
+        return (False, "label_duplicate_refs")
+    missing_watch = expected_watch - watch_ref_set
+    if missing_watch:
+        return (False, "label_missing_refs")
+    unknown_watch = watch_ref_set - expected_watch
+    if unknown_watch:
+        return (False, "label_unknown_refs")
+
+    return (True, None)
 
 
 # ---------------------------------------------------------------------------
@@ -1250,12 +1324,7 @@ def _check_internal_language(ai_result):
     Returns a deduplicated list of matched phrases (lower-cased), or empty
     list if clean.  Uses word-boundary matching, case-insensitive.
     """
-    all_text = " ".join(filter(None, [
-        ai_result.get("intro", ""),
-        ai_result.get("maintenance_summary", ""),
-        ai_result.get("watching", ""),
-        *ai_result.get("process_summaries", {}).values(),
-    ]))
+    all_text = _collect_ai_text(ai_result)
 
     hits = []
     for phrase, pattern in zip(_BANNED_PHRASES, _BANNED_PHRASE_RES):
@@ -1659,7 +1728,12 @@ def _render_notes_html(context):
                 for process in category.get("processes", []):
                     _render_process_block(parts, process, escape)
 
-        # Maintenance summary (AI-generated from Mason detail)
+        # Other updates (lease, leasing, unmatched process events)
+        other_updates = section.get("other_updates", "")
+        if other_updates:
+            _render_bullet_section(parts, other_updates, escape)
+
+        # Maintenance summary (back-filled from mason timeline entries)
         maint_summary = section.get("maintenance_summary", "")
         if maint_summary:
             parts.append(
@@ -2344,30 +2418,82 @@ def _build_single_portfolio_context(section, ai_result, period_label):
     """
     Build template context for a SINGLE portfolio's note rendering.
 
-    Wraps the section in a single-element portfolio_sections list so the
-    existing _render_financials_html / _render_notes_html can be reused.
+    Back-fills from the labelled AI response (timeline/still_open) into
+    the slots the renderer expects: process ai_summary, maintenance_summary,
+    other_updates, watching.  Matches timeline entries to processes by
+    FeedEvent.key ("process:<id>").
     """
-    summaries = ai_result.get("process_summaries", {})
+    feed_events = section.get("feed_events", [])
+    watching_events = section.get("watching_events", [])
 
-    fin = section.get("financials", {})
-    stmt_period = fin.get("statement_period", "")
+    # Build ref→line maps from AI result
+    timeline = ai_result.get("timeline", [])
+    ref_to_line = {}
+    for entry in timeline:
+        if isinstance(entry, dict):
+            ref_to_line[entry.get("ref", "")] = entry.get("line", "")
 
-    maint = section.get("maintenance", {})
+    still_open = ai_result.get("still_open", [])
+    wo_ref_to_line = {}
+    for entry in still_open:
+        if isinstance(entry, dict):
+            wo_ref_to_line[entry.get("ref", "")] = entry.get("line", "")
 
+    # Build process_id index from categories
     pipeline = section.get("pipeline", {})
     by_category = pipeline.get("processes_by_category", {})
+    process_index = {}  # pid → proc dict
+    for cat_key, procs in by_category.items():
+        for proc in procs:
+            pid = str(proc.get("process_id", ""))
+            if pid:
+                process_index[pid] = proc
+
+    # Match timeline entries to slots
+    maint_lines = []
+    other_lines = []
+    for i, ev in enumerate(feed_events, 1):
+        ref = f"e{i}"
+        line = ref_to_line.get(ref, "")
+        if not line:
+            continue
+        date_str = _format_event_date(ev.date)
+        dated_line = f"- {date_str}: {line}" if date_str else f"- {line}"
+
+        if ev.key.startswith("process:"):
+            pid = ev.key[len("process:"):]
+            if pid in process_index:
+                process_index[pid]["ai_summary"] = line
+            else:
+                # Process with no matching card → other_updates
+                other_lines.append(dated_line)
+        elif ev.source == "mason":
+            maint_lines.append(dated_line)
+        else:
+            other_lines.append(dated_line)
+
+    # Assemble watching from still_open
+    watching_lines = []
+    for i, ev in enumerate(watching_events, 1):
+        ref = f"w{i}"
+        line = wo_ref_to_line.get(ref, "")
+        if line:
+            watching_lines.append(f"- {line}")
+
+    # Build categories for renderer
     categories = []
     for cat_key, procs in by_category.items():
         label = CATEGORY_LABELS.get(cat_key, cat_key.replace("_", " ").title())
-        for proc in procs:
-            pid = str(proc.get("process_id", ""))
-            proc["ai_summary"] = summaries.get(pid, "")
         categories.append({
             "key": cat_key,
             "label": label,
             "processes": procs,
             "count": len(procs),
         })
+
+    fin = section.get("financials", {})
+    stmt_period = fin.get("statement_period", "")
+    maint = section.get("maintenance", {})
 
     template_maint = {
         "has_data": maint.get("_has_data", False),
@@ -2386,8 +2512,9 @@ def _build_single_portfolio_context(section, ai_result, period_label):
         "total_distribution": fin.get("total_distribution"),
         "ending_balance": fin.get("ending_balance"),
         "maintenance": template_maint,
-        "maintenance_summary": ai_result.get("maintenance_summary", ""),
-        "watching": ai_result.get("watching", ""),
+        "maintenance_summary": "\n".join(maint_lines),
+        "other_updates": "\n".join(other_lines),
+        "watching": "\n".join(watching_lines),
         "categories": categories,
         "unit_count": section.get("unit_count", 1),
         "units": section.get("units", []),
@@ -2404,34 +2531,52 @@ def _build_single_portfolio_generated_note(ai_result, section):
     """
     Build plain-text generated_note for a single portfolio.
 
-    Intro + maintenance_summary + process summaries by category + watching.
+    Assembles from the labelled AI response: intro + timeline lines
+    (with dates from feed events) + still_open lines.
     """
+    feed_events = section.get("feed_events", [])
+    watching_events = section.get("watching_events", [])
+
     parts = []
     intro = ai_result.get("intro", "")
     if intro:
         parts.append(intro)
 
-    maint_summary = ai_result.get("maintenance_summary", "")
-    if maint_summary:
-        parts.append(f"Maintenance:\n{maint_summary}")
+    # Timeline: join lines in feed order with dates from events
+    timeline = ai_result.get("timeline", [])
+    ref_to_line = {}
+    for entry in timeline:
+        if isinstance(entry, dict):
+            ref_to_line[entry.get("ref", "")] = entry.get("line", "")
 
-    summaries = ai_result.get("process_summaries", {})
-    pipeline = section.get("pipeline", {})
-    by_category = pipeline.get("processes_by_category", {})
-    for cat_key, procs in by_category.items():
-        label = CATEGORY_LABELS.get(cat_key, cat_key.replace("_", " ").title())
-        cat_lines = []
-        for proc in procs:
-            pid = str(proc.get("process_id", ""))
-            summary = summaries.get(pid, "")
-            if summary:
-                cat_lines.append(summary)
-        if cat_lines:
-            parts.append(f"{label}:\n" + "\n".join(f"- {s}" for s in cat_lines))
+    timeline_lines = []
+    for i, ev in enumerate(feed_events, 1):
+        ref = f"e{i}"
+        line = ref_to_line.get(ref, "")
+        if line:
+            date_str = _format_event_date(ev.date)
+            if date_str:
+                timeline_lines.append(f"- {date_str}: {line}")
+            else:
+                timeline_lines.append(f"- {line}")
+    if timeline_lines:
+        parts.append("\n".join(timeline_lines))
 
-    watching = ai_result.get("watching", "")
-    if watching:
-        parts.append(f"What We're Watching:\n{watching}")
+    # Still open → "What We're Watching"
+    still_open = ai_result.get("still_open", [])
+    wo_ref_to_line = {}
+    for entry in still_open:
+        if isinstance(entry, dict):
+            wo_ref_to_line[entry.get("ref", "")] = entry.get("line", "")
+
+    wo_lines = []
+    for i, ev in enumerate(watching_events, 1):
+        ref = f"w{i}"
+        line = wo_ref_to_line.get(ref, "")
+        if line:
+            wo_lines.append(f"- {line}")
+    if wo_lines:
+        parts.append("What We're Watching:\n" + "\n".join(wo_lines))
 
     return "\n\n".join(parts)
 
@@ -2774,13 +2919,42 @@ def generate_portfolio_notes(
                 continue
 
             # Owner-agnostic AI call (one per portfolio)
-            user_prompt = _build_single_portfolio_prompt(section, period_start)
+            as_of_date = _date.today()
+            user_prompt = _build_single_portfolio_prompt(section, period_start, as_of_date)
             ai_result, rejection_reason = _call_anthropic(
                 voice_guide.instructions, user_prompt,
             )
 
             # Validation flags
             validation_flags = {}
+
+            # --- Labelled-response gate (hard reject with retry) ---
+            if ai_result and not rejection_reason:
+                label_ok, label_reason = _validate_labelled_response(
+                    ai_result,
+                    section.get("feed_events", []),
+                    section.get("watching_events", []),
+                )
+                if not label_ok:
+                    logger.warning(
+                        "comms_label_mismatch_retrying",
+                        extra={
+                            "portfolio": portfolio.name,
+                            "reason": label_reason,
+                        },
+                    )
+                    # Retry once
+                    ai_result, rejection_reason = _call_anthropic(
+                        voice_guide.instructions, user_prompt,
+                    )
+                    if ai_result and not rejection_reason:
+                        label_ok, label_reason = _validate_labelled_response(
+                            ai_result,
+                            section.get("feed_events", []),
+                            section.get("watching_events", []),
+                        )
+                        if not label_ok:
+                            rejection_reason = label_reason
 
             # --- Output gate: rejected responses get an empty note row ---
             if rejection_reason:
@@ -2909,6 +3083,7 @@ def generate_portfolio_notes(
                     "notes_html": notes_html,
                     "generated_note": generated_note,
                     "approved_generated_note": "",
+                    "structured_note": ai_result,
                     "status": "draft",
                     "validation_flags": validation_flags,
                 },

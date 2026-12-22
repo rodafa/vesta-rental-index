@@ -1119,7 +1119,7 @@ def test_render_watching_line_shape():
     assert lines[0] == "=== Watching ==="
     assert len(lines) == 2
     line = lines[1]
-    assert line.startswith("- 90 Moody Avenue - Unit #2 | listing_status | ")
+    assert line.startswith("- [w1] 90 Moody Avenue - Unit #2 | listing_status | ")
     assert line.endswith(" | since 2026-11-18")
 
 

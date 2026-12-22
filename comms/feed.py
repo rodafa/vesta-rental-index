@@ -961,30 +961,34 @@ def build_feed(events, period_start, period_end):
 # ---------------------------------------------------------------------------
 
 def render_feed_block(feed_events):
-    """Render the dated feed block.
+    """Render the dated feed block with [eN] labels.
 
-    Returns a string starting with "=== Feed ===" with one line per event.
+    Returns a string starting with "=== Feed ===" with one labelled line
+    per event.  Labels are stable: e1, e2, ... in list order.
     """
     lines = ["=== Feed ==="]
-    for ev in feed_events:
+    for i, ev in enumerate(feed_events, 1):
+        ref = f"e{i}"
         loc = ev.location
         clean = " ".join(ev.fact_text.split())
-        lines.append(f"- {ev.date} | {loc} | {ev.kind} | {clean}")
+        lines.append(f"- [{ref}] {ev.date} | {loc} | {ev.kind} | {clean}")
     return "\n".join(lines)
 
 
 def render_watching_block(watching_events):
-    """Render the watching block.
+    """Render the watching block with [wN] labels.
 
     Returns a string starting with "=== Watching ===" or "" when empty.
+    Labels are stable: w1, w2, ... in list order.
     """
     if not watching_events:
         return ""
     lines = ["=== Watching ==="]
-    for ev in watching_events:
+    for i, ev in enumerate(watching_events, 1):
+        ref = f"w{i}"
         loc = ev.location
         clean = " ".join(ev.fact_text.split())
-        parts = [f"- {loc} | {ev.kind}"]
+        parts = [f"- [{ref}] {loc} | {ev.kind}"]
         if clean and clean != ev.kind:
             parts.append(f" | {clean}")
         if ev.since and not ev.scheduled_date:
